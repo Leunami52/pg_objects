@@ -1,0 +1,13 @@
+# build products
+*.o
+*.so
+*.bc
+# test output
+test/results/
+test/output_iso/
+test/discard_out/
+test/regression.diffs
+test/regression.out
+__pycache__/
+# working log of the development sessions
+STATUS.md

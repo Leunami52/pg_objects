@@ -1,0 +1,475 @@
+SET search_path = public, objects;
+CREATE TABLE party (name text);
+CREATE TABLE org (vat text) INHERITS (party);
+SELECT create_class('party');
+ create_class 
+--------------
+ 
+(1 row)
+
+INSERT INTO party (name) VALUES ('p1'), ('p2');
+INSERT INTO org (name, vat) VALUES ('o1', 'AT1'), ('o2', 'AT2');
+CREATE TABLE invoice (id int, payer ref, issuer ref);
+INSERT INTO invoice SELECT 1, self, NULL FROM party WHERE name = 'p1';
+INSERT INTO invoice VALUES (2, 'party:999', NULL);
+-- validation of existing rows
+SELECT reference('invoice', 'payer', 'party');
+ERROR:  column "payer" of "public.invoice" contains a dangling reference: public.party:999
+CONTEXT:  PL/pgSQL function objects.reference(regclass,name,regclass,text,boolean,boolean,boolean) line 108 at RAISE
+DELETE FROM invoice WHERE id = 2;
+SELECT reference('invoice', 'nosuch', 'party');
+ERROR:  column "nosuch" of "public.invoice" does not exist
+CONTEXT:  PL/pgSQL function objects.reference(regclass,name,regclass,text,boolean,boolean,boolean) line 36 at RAISE
+SELECT reference('invoice', 'id', 'party');
+ERROR:  column "id" of "public.invoice" is not of type objects.ref
+CONTEXT:  PL/pgSQL function objects.reference(regclass,name,regclass,text,boolean,boolean,boolean) line 38 at RAISE
+SELECT reference('invoice', 'payer', 'invoice');
+ERROR:  "public.invoice" is not a class
+HINT:  Use objects.create_class() first.
+CONTEXT:  PL/pgSQL function objects.reference(regclass,name,regclass,text,boolean,boolean,boolean) line 41 at RAISE
+SELECT reference('invoice', 'payer', 'party', on_delete => 'explode');
+ERROR:  on_delete must be one of: restrict, cascade, set null
+CONTEXT:  PL/pgSQL function objects.reference(regclass,name,regclass,text,boolean,boolean,boolean) line 16 at RAISE
+SELECT reference('invoice', 'payer', 'party');
+ reference 
+-----------
+ 
+(1 row)
+
+SELECT reference('invoice', 'issuer', 'org', on_delete => 'set null');
+ reference 
+-----------
+ 
+(1 row)
+
+\d invoice
+              Table "public.invoice"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ id     | integer |           |          | 
+ payer  | ref     |           |          | 
+ issuer | ref     |           |          | 
+Indexes:
+    "invoice_issuer_idx" btree (issuer)
+    "invoice_payer_idx" btree (payer)
+Check constraints:
+    "invoice_issuer_scope" CHECK (is_of(issuer, 'org'::regclass))
+    "invoice_payer_scope" CHECK (is_of(payer, 'party'::regclass))
+Triggers:
+    objects_ref_check_issuer AFTER INSERT OR UPDATE OF issuer ON invoice NOT DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION ri_check('set null')
+    objects_ref_check_payer AFTER INSERT OR UPDATE OF payer ON invoice NOT DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION ri_check('restrict')
+    objects_ref_recheck_issuer AFTER UPDATE ON invoice NOT DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW WHEN (ref_distinct(old.issuer, new.issuer)) EXECUTE FUNCTION ri_recheck('set null')
+    objects_ref_recheck_payer AFTER UPDATE ON invoice NOT DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW WHEN (ref_distinct(old.payer, new.payer)) EXECUTE FUNCTION ri_recheck('restrict')
+
+SELECT * FROM reference_columns WHERE "table" = 'invoice'::regclass ORDER BY "column";
+  table  | column | scope | checked | on_delete 
+---------+--------+-------+---------+-----------
+ invoice | issuer | org   | t       | set null
+ invoice | payer  | party | t       | restrict
+(2 rows)
+
+-- scope
+INSERT INTO invoice SELECT 3, p.self, p.self FROM party p WHERE name = 'p2';
+ERROR:  new row for relation "invoice" violates check constraint "invoice_issuer_scope"
+DETAIL:  Failing row contains (3, party:2, party:2).
+INSERT INTO invoice VALUES (3, 'invoice:1', NULL);
+ERROR:  new row for relation "invoice" violates check constraint "invoice_payer_scope"
+DETAIL:  Failing row contains (3, invoice:1, null).
+-- existence, in any table of the target hierarchy
+INSERT INTO invoice VALUES (3, 'party:999', NULL);
+ERROR:  insert or update on table "invoice" violates checked reference "payer"
+DETAIL:  Object party:999 does not exist.
+INSERT INTO invoice VALUES (3, 'org:999', NULL);
+ERROR:  insert or update on table "invoice" violates checked reference "payer"
+DETAIL:  Object org:999 does not exist.
+INSERT INTO invoice SELECT 3, p.self, o.self FROM party p, org o WHERE p.name = 'p2' AND o.name = 'o1';
+INSERT INTO invoice SELECT 4, o.self, o.self FROM org o WHERE o.name = 'o2';
+UPDATE invoice SET payer = 'org:999' WHERE id = 4;
+ERROR:  insert or update on table "invoice" violates checked reference "payer"
+DETAIL:  Object org:999 does not exist.
+UPDATE invoice SET id = id WHERE id = 4;
+-- restrict
+DELETE FROM party WHERE name = 'p1';
+ERROR:  update or delete on table "party" violates checked reference "payer" on table "invoice"
+DETAIL:  Object party:1 is still referenced from table "invoice".
+DELETE FROM org WHERE name = 'o2';
+ERROR:  update or delete on table "org" violates checked reference "payer" on table "invoice"
+DETAIL:  Object org:4 is still referenced from table "invoice".
+UPDATE party SET self = make_ref(tableoid, 777) WHERE name = 'p2';
+ERROR:  update or delete on table "party" violates checked reference "payer" on table "invoice"
+DETAIL:  Object party:2 is still referenced from table "invoice".
+UPDATE party SET name = 'p2x' WHERE name = 'p2';
+-- set null
+UPDATE invoice SET payer = (SELECT self FROM party WHERE name = 'p1') WHERE id = 4;
+DELETE FROM org WHERE name = 'o2';
+SELECT * FROM invoice ORDER BY id;
+ id |  payer  | issuer 
+----+---------+--------
+  1 | party:1 | 
+  3 | party:2 | org:3
+  4 | party:1 | 
+(3 rows)
+
+-- an unreferenced object can go
+INSERT INTO party (name) VALUES ('free');
+DELETE FROM party WHERE name = 'free';
+-- cascade, through a subclass that is created after the reference
+CREATE TABLE memo (about ref, txt text);
+SELECT reference('memo', 'about', 'party', on_delete => 'cascade');
+ reference 
+-----------
+ 
+(1 row)
+
+CREATE TABLE charity (cause text) INHERITS (org);
+INSERT INTO charity (name, cause) VALUES ('c1', 'cats');
+INSERT INTO memo SELECT self, 'on ' || name FROM party;
+INSERT INTO invoice SELECT 5, self, self FROM charity;
+SELECT tgname FROM pg_trigger WHERE tgrelid = 'charity'::regclass AND NOT tgisinternal ORDER BY 1;
+           tgname           
+----------------------------
+ objects_ref_guard
+ objects_ref_guard_act
+ objects_ref_guard_recheck
+ objects_ref_guard_truncate
+(4 rows)
+
+DELETE FROM charity;
+ERROR:  update or delete on table "charity" violates checked reference "payer" on table "invoice"
+DETAIL:  Object charity:6 is still referenced from table "invoice".
+UPDATE invoice SET payer = NULL WHERE id = 5;
+DELETE FROM charity;
+SELECT * FROM memo ORDER BY txt;
+  about  |  txt   
+---------+--------
+ org:3   | on o1
+ party:1 | on p1
+ party:2 | on p2x
+(3 rows)
+
+SELECT * FROM invoice ORDER BY id;
+ id |  payer  | issuer 
+----+---------+--------
+  1 | party:1 | 
+  3 | party:2 | org:3
+  4 | party:1 | 
+  5 |         | 
+(4 rows)
+
+-- a referencing table with children: checks are inherited as well
+CREATE TABLE credit_note (reason text) INHERITS (invoice);
+INSERT INTO credit_note VALUES (9, 'party:999', NULL, 'x');
+ERROR:  insert or update on table "credit_note" violates checked reference "payer"
+DETAIL:  Object party:999 does not exist.
+INSERT INTO credit_note SELECT 9, self, NULL, 'x' FROM party WHERE name = 'p2x';
+DELETE FROM party WHERE name = 'p2x';
+ERROR:  update or delete on table "party" violates checked reference "payer" on table "invoice"
+DETAIL:  Object party:2 is still referenced from table "invoice".
+SELECT * FROM reference_columns WHERE "table" = 'credit_note'::regclass ORDER BY "column";
+    table    | column | scope | checked | on_delete 
+-------------+--------+-------+---------+-----------
+ credit_note | issuer | org   | t       | set null
+ credit_note | payer  | party | t       | restrict
+(2 rows)
+
+-- circular references need a deferrable check
+CREATE TABLE dept (dname text, head ref);
+SELECT create_class('dept');
+ create_class 
+--------------
+ 
+(1 row)
+
+CREATE TABLE staff (sname text, dept ref);
+SELECT create_class('staff');
+ create_class 
+--------------
+ 
+(1 row)
+
+SELECT reference('staff', 'dept', 'dept');
+ reference 
+-----------
+ 
+(1 row)
+
+SELECT reference('dept', 'head', 'staff', "deferrable" => true);
+ reference 
+-----------
+ 
+(1 row)
+
+BEGIN;
+SET CONSTRAINTS ALL DEFERRED;
+INSERT INTO dept (self, dname, head) VALUES (make_ref('dept', 100), 'R&D', make_ref('staff', 100));
+INSERT INTO staff (self, sname, dept) VALUES (make_ref('staff', 100), 'hedy', make_ref('dept', 100));
+COMMIT;
+BEGIN;
+SET CONSTRAINTS ALL DEFERRED;
+INSERT INTO dept (dname, head) VALUES ('Ops', make_ref('staff', 200));
+COMMIT;
+ERROR:  insert or update on table "dept" violates checked reference "head"
+DETAIL:  Object staff:200 does not exist.
+SELECT d.dname, (d.head::staff).sname, ((d.head::staff).dept::dept).dname AS back FROM dept d;
+ dname | sname | back 
+-------+-------+------
+ R&D   | hedy  | R&D
+(1 row)
+
+-- deleting both ends in one transaction
+BEGIN;
+SET CONSTRAINTS ALL DEFERRED;
+DELETE FROM staff;
+DELETE FROM dept;
+COMMIT;
+SELECT count(*) FROM dept, staff;
+ count 
+-------
+     0
+(1 row)
+
+-- ON DELETE actions are carried out at once even when constraints are
+-- deferred; only the "nothing restricts this" check waits for commit
+CREATE TABLE act_obj (label text);
+SELECT create_class('act_obj');
+ create_class 
+--------------
+ 
+(1 row)
+
+CREATE TABLE act_casc (o ref);
+CREATE TABLE act_null (o ref);
+CREATE TABLE act_rest (o ref);
+SELECT reference('act_casc', 'o', 'act_obj', 'cascade');
+ reference 
+-----------
+ 
+(1 row)
+
+SELECT reference('act_null', 'o', 'act_obj', 'set null', "deferrable" => true);
+ reference 
+-----------
+ 
+(1 row)
+
+SELECT reference('act_rest', 'o', 'act_obj', "deferrable" => true);
+ reference 
+-----------
+ 
+(1 row)
+
+INSERT INTO act_obj (label) VALUES ('a'), ('b');
+INSERT INTO act_casc SELECT self FROM act_obj;
+INSERT INTO act_null SELECT self FROM act_obj;
+INSERT INTO act_rest SELECT self FROM act_obj WHERE label = 'b';
+BEGIN;
+SET CONSTRAINTS ALL DEFERRED;
+DELETE FROM act_obj WHERE label = 'a';
+SELECT (SELECT count(*) FROM act_casc) AS cascaded_to, (SELECT count(o) FROM act_null) AS not_nulled;
+ cascaded_to | not_nulled 
+-------------+------------
+           1 |          1
+(1 row)
+
+COMMIT;
+BEGIN;
+SET CONSTRAINTS ALL DEFERRED;
+DELETE FROM act_obj WHERE label = 'b';
+SELECT count(*) AS still_restricting FROM act_rest;
+ still_restricting 
+-------------------
+                 1
+(1 row)
+
+COMMIT;
+ERROR:  update or delete on table "act_obj" violates checked reference "o" on table "act_rest"
+DETAIL:  Object act_obj:2 is still referenced from table "act_rest".
+BEGIN;
+SET CONSTRAINTS ALL DEFERRED;
+DELETE FROM act_obj WHERE label = 'b';
+DELETE FROM act_rest;
+COMMIT;
+SELECT (SELECT count(*) FROM act_obj) AS objects, (SELECT count(*) FROM act_casc) AS casc, (SELECT count(o) FROM act_null) AS nulls;
+ objects | casc | nulls 
+---------+------+-------
+       0 |    0 |     0
+(1 row)
+
+DROP TABLE act_casc, act_null, act_rest, act_obj;
+-- unchecked but scoped
+CREATE TABLE bookmark (target ref);
+SELECT reference('bookmark', 'target', 'org', checked => false);
+ reference 
+-----------
+ 
+(1 row)
+
+INSERT INTO bookmark VALUES ('org:12345');
+INSERT INTO bookmark VALUES ('party:1');
+ERROR:  new row for relation "bookmark" violates check constraint "bookmark_target_scope"
+DETAIL:  Failing row contains (party:1).
+SELECT * FROM reference_columns WHERE "table" = 'bookmark'::regclass;
+  table   | column | scope | checked | on_delete 
+----------+--------+-------+---------+-----------
+ bookmark | target | org   | f       | 
+(1 row)
+
+-- removing a reference constraint
+SELECT unreference('invoice', 'payer');
+ unreference 
+-------------
+ 
+(1 row)
+
+INSERT INTO invoice VALUES (20, 'invoice:1', NULL);
+SELECT * FROM reference_columns WHERE "table" IN ('invoice'::regclass, 'credit_note'::regclass) ORDER BY "table"::text, "column";
+    table    | column | scope | checked | on_delete 
+-------------+--------+-------+---------+-----------
+ credit_note | issuer | org   | t       | set null
+ credit_note | payer  |       | f       | 
+ invoice     | issuer | org   | t       | set null
+ invoice     | payer  |       | f       | 
+(4 rows)
+
+-- rollback to savepoint leaves caches consistent
+BEGIN;
+SAVEPOINT s;
+CREATE TABLE ngo () INHERITS (org);
+INSERT INTO ngo (name) VALUES ('n1');
+INSERT INTO memo SELECT self, 'ngo' FROM ngo;
+ROLLBACK TO s;
+INSERT INTO memo VALUES ('org:999', 'bad');
+ERROR:  insert or update on table "memo" violates checked reference "about"
+DETAIL:  Object org:999 does not exist.
+COMMIT;
+SELECT is_of(make_ref('org', 1), 'party'), is_of(make_ref('party', 1), 'org');
+ is_of | is_of 
+-------+-------
+ t     | f
+(1 row)
+
+-- TRUNCATE of a referenced class is guarded like DELETE
+CREATE TABLE asset (tag text);
+CREATE TABLE laptop () INHERITS (asset);
+SELECT create_class('asset');
+ create_class 
+--------------
+ 
+(1 row)
+
+CREATE TABLE loan (item ref, who text);
+CREATE TABLE audit (item ref);
+CREATE TABLE note (item ref, txt text);
+SELECT reference('loan', 'item', 'asset');
+ reference 
+-----------
+ 
+(1 row)
+
+SELECT reference('audit', 'item', 'asset', on_delete => 'cascade');
+ reference 
+-----------
+ 
+(1 row)
+
+SELECT reference('note', 'item', 'asset', on_delete => 'set null');
+ reference 
+-----------
+ 
+(1 row)
+
+INSERT INTO asset (tag) VALUES ('a1');
+INSERT INTO laptop (tag) VALUES ('l1'), ('l2');
+INSERT INTO loan SELECT self, 'x' FROM asset;
+INSERT INTO audit SELECT self FROM asset;
+INSERT INTO note SELECT self, tag FROM asset;
+TRUNCATE laptop;
+ERROR:  truncate on table "laptop" violates checked reference "item" on table "loan"
+DETAIL:  Objects of "laptop" are still referenced from table "loan".
+HINT:  Truncate table "loan" at the same time.
+TRUNCATE asset;
+ERROR:  truncate on table "asset" violates checked reference "item" on table "loan"
+DETAIL:  Objects of "asset" are still referenced from table "loan".
+HINT:  Truncate table "loan" at the same time.
+SELECT count(*) FROM asset;
+ count 
+-------
+     3
+(1 row)
+
+DELETE FROM loan WHERE is_of(item, 'laptop');
+TRUNCATE laptop;
+SELECT * FROM audit;
+  item   
+---------
+ asset:1
+(1 row)
+
+SELECT * FROM note ORDER BY txt;
+  item   | txt 
+---------+-----
+ asset:1 | a1
+         | l1
+         | l2
+(3 rows)
+
+TRUNCATE asset, loan;
+SELECT (SELECT count(*) FROM asset) AS assets, (SELECT count(*) FROM loan) AS loans, (SELECT count(*) FROM audit) AS audits;
+ assets | loans | audits 
+--------+-------+--------
+      0 |     0 |      0
+(1 row)
+
+SELECT tgname FROM pg_trigger WHERE tgrelid = 'laptop'::regclass AND NOT tgisinternal ORDER BY 1;
+           tgname           
+----------------------------
+ objects_ref_guard
+ objects_ref_guard_act
+ objects_ref_guard_recheck
+ objects_ref_guard_truncate
+(4 rows)
+
+-- If the trigger that carries out CASCADE and SET NULL is disabled, the
+-- delete is refused: nothing else would deal with the references.
+CREATE TABLE off_obj (label text);
+SELECT create_class('off_obj');
+ create_class 
+--------------
+ 
+(1 row)
+
+CREATE TABLE off_link (o ref);
+SELECT reference('off_link', 'o', 'off_obj', 'cascade');
+ reference 
+-----------
+ 
+(1 row)
+
+INSERT INTO off_obj (label) VALUES ('a');
+INSERT INTO off_link SELECT self FROM off_obj;
+ALTER TABLE off_obj DISABLE TRIGGER objects_ref_guard_act;
+DELETE FROM off_obj;
+ERROR:  update or delete on table "off_obj" violates checked reference "o" on table "off_link"
+DETAIL:  Object off_obj:1 is still referenced from table "off_link".
+SELECT (SELECT count(*) FROM off_obj) AS objects, (SELECT count(*) FROM off_link) AS links;
+ objects | links 
+---------+-------
+       1 |     1
+(1 row)
+
+-- the same if it is set to fire in replication sessions only
+ALTER TABLE off_obj ENABLE REPLICA TRIGGER objects_ref_guard_act;
+DELETE FROM off_obj;
+ERROR:  update or delete on table "off_obj" violates checked reference "o" on table "off_link"
+DETAIL:  Object off_obj:1 is still referenced from table "off_link".
+-- but not if it merely has another name
+ALTER TABLE off_obj ENABLE TRIGGER objects_ref_guard_act;
+ALTER TRIGGER objects_ref_guard_act ON off_obj RENAME TO renamed_act;
+DELETE FROM off_obj;
+SELECT (SELECT count(*) FROM off_obj) AS objects, (SELECT count(*) FROM off_link) AS links;
+ objects | links 
+---------+-------
+       0 |     0
+(1 row)
+
+DROP TABLE off_link, off_obj;

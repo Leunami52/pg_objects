@@ -1,0 +1,33 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1b s1del s2ref s1c s2chk
+step s1b: BEGIN;
+step s1del: DELETE FROM dchild;
+step s2ref: SELECT objects.reference('dnew', 'r', 'dparent'); <waiting ...>
+step s1c: COMMIT;
+step s2ref: <... completed>
+ERROR:  column "r" of "public.dnew" contains a dangling reference: public.dchild:1
+step s2chk: SELECT count(*) AS dangling FROM dnew WHERE r IS NOT NULL AND NOT objects.ref_exists(r);
+dangling
+--------
+       1
+(1 row)
+
+
+starting permutation: s1b s1sub s2ref s1c s2trg
+step s1b: BEGIN;
+step s1sub: CREATE TABLE dchild2 () INHERITS (dparent);
+step s2ref: SELECT objects.reference('dnew', 'r', 'dparent'); <waiting ...>
+step s1c: COMMIT;
+step s2ref: <... completed>
+reference
+---------
+         
+(1 row)
+
+step s2trg: SELECT count(*) AS guards FROM pg_trigger WHERE tgrelid = 'dchild2'::regclass AND tgname = 'objects_ref_guard';
+guards
+------
+     1
+(1 row)
+

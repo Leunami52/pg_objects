@@ -1,0 +1,260 @@
+CREATE EXTENSION pg_objects;
+SET search_path = public, objects;
+-- the ref type
+SELECT 'pg_class:1'::ref, 'pg_catalog.pg_class:-5'::ref;
+    ref     |     ref     
+------------+-------------
+ pg_class:1 | pg_class:-5
+(1 row)
+
+SELECT 'nosuchtable:1'::ref;
+ERROR:  relation "nosuchtable" does not exist
+LINE 1: SELECT 'nosuchtable:1'::ref;
+               ^
+SELECT 'pg_class'::ref;
+ERROR:  invalid input syntax for type ref: "pg_class"
+LINE 1: SELECT 'pg_class'::ref;
+               ^
+HINT:  A reference is written as <table>:<id>.
+SELECT 'pg_class:'::ref;
+ERROR:  invalid input syntax for type ref: "pg_class:"
+LINE 1: SELECT 'pg_class:'::ref;
+               ^
+HINT:  A reference is written as <table>:<id>.
+SELECT 'pg_class:x'::ref;
+ERROR:  invalid input syntax for type bigint: "x"
+LINE 1: SELECT 'pg_class:x'::ref;
+               ^
+SELECT pg_input_is_valid('pg_class:7', 'objects.ref'), pg_input_is_valid('nosuch:7', 'objects.ref'),
+       pg_input_is_valid('pg_class:9223372036854775808', 'objects.ref');
+ pg_input_is_valid | pg_input_is_valid | pg_input_is_valid 
+-------------------+-------------------+-------------------
+ t                 | f                 | f
+(1 row)
+
+SELECT ref_class('pg_class:42'), ref_id('pg_class:42'), make_ref('pg_type', 9223372036854775807);
+ ref_class | ref_id |          make_ref           
+-----------+--------+-----------------------------
+ pg_class  |     42 | pg_type:9223372036854775807
+(1 row)
+
+SELECT make_ref('pg_class', 1) = 'pg_class:1', make_ref('pg_class', 1) <> 'pg_class:2',
+       'pg_class:1'::ref < 'pg_class:2', 'pg_class:2'::ref <= 'pg_class:2',
+       'pg_class:3'::ref > 'pg_class:2', 'pg_class:2'::ref >= 'pg_class:3';
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------
+ t        | t        | t        | t        | t        | f
+(1 row)
+
+SELECT ref_hash('pg_class:1') = ref_hash('pg_class:1'), ref_hash('pg_class:1') <> ref_hash('pg_class:2');
+ ?column? | ?column? 
+----------+----------
+ t        | t
+(1 row)
+
+-- classes
+CREATE TABLE person (name text);
+CREATE TABLE employee (salary numeric) INHERITS (person);
+INSERT INTO person VALUES ('ann');
+INSERT INTO employee VALUES ('bob', 10);
+SELECT self_column('person');
+ self_column 
+-------------
+ 
+(1 row)
+
+SELECT create_class('person');
+ create_class 
+--------------
+ 
+(1 row)
+
+SELECT create_class('person');
+ERROR:  "public.person" is already a class
+CONTEXT:  PL/pgSQL function objects.create_class(regclass,name) line 23 at RAISE
+SELECT create_class('employee');
+ERROR:  "public.employee" is already a class
+CONTEXT:  PL/pgSQL function objects.create_class(regclass,name) line 23 at RAISE
+SELECT self_column('person'), self_index('person'), self_index('employee');
+ self_column |   self_index    |    self_index     
+-------------+-----------------+-------------------
+ self        | person_self_key | employee_self_key
+(1 row)
+
+SELECT tableoid::regclass, * FROM person ORDER BY self;
+ tableoid | name |    self    
+----------+------+------------
+ person   | ann  | person:1
+ employee | bob  | employee:2
+(2 rows)
+
+-- new subclasses are adopted automatically
+CREATE TABLE manager (reports int) INHERITS (employee);
+INSERT INTO manager (name, salary, reports) VALUES ('cy', 99, 3);
+INSERT INTO person (name) VALUES ('dee');
+\d manager
+                                             Table "public.manager"
+ Column  |  Type   | Collation | Nullable |                               Default                               
+---------+---------+-----------+----------+---------------------------------------------------------------------
+ name    | text    |           |          | 
+ salary  | numeric |           |          | 
+ self    | ref     |           | not null | make_ref('manager'::regclass, nextval('person_self_seq'::regclass))
+ reports | integer |           |          | 
+Indexes:
+    "manager_self_key" UNIQUE CONSTRAINT, btree (self)
+Check constraints:
+    "person_self_identity" CHECK (ref_is_self(self, tableoid))
+Inherits: employee
+
+SELECT tableoid::regclass, name, self FROM person ORDER BY self;
+ tableoid | name |    self    
+----------+------+------------
+ person   | ann  | person:1
+ person   | dee  | person:4
+ employee | bob  | employee:2
+ manager  | cy   | manager:3
+(4 rows)
+
+SELECT * FROM classes ORDER BY class::text;
+  class   | identity_column | superclasses 
+----------+-----------------+--------------
+ employee | self            | {person}
+ manager  | self            | {employee}
+ person   | self            | {}
+(3 rows)
+
+SELECT * FROM subclasses('person');
+ subclasses 
+------------
+ person
+ employee
+ manager
+(3 rows)
+
+SELECT * FROM superclasses('manager');
+ superclasses 
+--------------
+ manager
+ employee
+ person
+(3 rows)
+
+-- identities cannot be forged or duplicated, in any table of the hierarchy
+INSERT INTO employee (name, self) VALUES ('forged', 'person:1');
+ERROR:  new row for relation "employee" violates check constraint "person_self_identity"
+DETAIL:  Failing row contains (forged, null, person:1).
+INSERT INTO employee (name, self) SELECT 'dup', self FROM ONLY employee;
+ERROR:  duplicate key value violates unique constraint "employee_self_key"
+DETAIL:  Key (self)=(employee:2) already exists.
+INSERT INTO manager (name, self) VALUES ('null', NULL);
+ERROR:  null value in column "self" of relation "manager" violates not-null constraint
+DETAIL:  Failing row contains (null, null, null, null).
+UPDATE person SET self = 'employee:1' WHERE name = 'ann';
+ERROR:  new row for relation "person" violates check constraint "person_self_identity"
+DETAIL:  Failing row contains (ann, employee:1).
+SELECT count(*), count(DISTINCT self) FROM person;
+ count | count 
+-------+-------
+     4 |     4
+(1 row)
+
+-- an identity column declared up front keeps its position
+CREATE TABLE vehicle (oid_ ref, plate text);
+INSERT INTO vehicle (plate) VALUES ('AB-1');
+SELECT create_class('vehicle', 'oid_');
+ create_class 
+--------------
+ 
+(1 row)
+
+INSERT INTO vehicle (plate) VALUES ('CD-2');
+SELECT * FROM vehicle ORDER BY oid_;
+   oid_    | plate 
+-----------+-------
+ vehicle:1 | AB-1
+ vehicle:2 | CD-2
+(2 rows)
+
+CREATE TABLE notaref (self int);
+SELECT create_class('notaref');
+ERROR:  column "self" of "public.notaref" exists but is not of type objects.ref
+CONTEXT:  PL/pgSQL function objects.create_class(regclass,name) line 44 at RAISE
+-- a table joining a hierarchy later is adopted too
+CREATE TABLE truck (oid_ ref NOT NULL DEFAULT make_ref('truck', 1000), plate text, load int,
+                    CONSTRAINT vehicle_oid__identity CHECK (ref_is_self(oid_, tableoid)));
+ALTER TABLE truck INHERIT vehicle;
+INSERT INTO truck (plate, load) VALUES ('EF-3', 7), ('GH-4', 8);
+SELECT tableoid::regclass, * FROM vehicle ORDER BY oid_;
+ tableoid |   oid_    | plate 
+----------+-----------+-------
+ vehicle  | vehicle:1 | AB-1
+ vehicle  | vehicle:2 | CD-2
+ truck    | truck:3   | EF-3
+ truck    | truck:4   | GH-4
+(4 rows)
+
+-- sorting, grouping, joining and indexing references
+CREATE TABLE refs AS SELECT self AS r, name FROM person;
+INSERT INTO refs SELECT r, name || '2' FROM refs;
+CREATE INDEX ON refs USING hash (r);
+ANALYZE refs;
+SELECT r, count(*) FROM refs GROUP BY r ORDER BY r DESC;
+     r      | count 
+------------+-------
+ manager:3  |     2
+ employee:2 |     2
+ person:4   |     2
+ person:1   |     2
+(4 rows)
+
+SET enable_hashjoin = off; SET enable_nestloop = off;
+SELECT p.name, x.name FROM person p JOIN refs x ON x.r = p.self ORDER BY 1, 2;
+ name | name 
+------+------
+ ann  | ann
+ ann  | ann2
+ bob  | bob
+ bob  | bob2
+ cy   | cy
+ cy   | cy2
+ dee  | dee
+ dee  | dee2
+(8 rows)
+
+RESET enable_hashjoin; SET enable_mergejoin = off;
+SELECT p.name, x.name FROM person p JOIN refs x ON x.r = p.self ORDER BY 1, 2;
+ name | name 
+------+------
+ ann  | ann
+ ann  | ann2
+ bob  | bob
+ bob  | bob2
+ cy   | cy
+ cy   | cy2
+ dee  | dee
+ dee  | dee2
+(8 rows)
+
+RESET enable_nestloop; RESET enable_mergejoin;
+SELECT min(r), max(r), min(r) FILTER (WHERE is_of(r, 'employee')) FROM refs;
+   min    |    max    |    min     
+----------+-----------+------------
+ person:1 | manager:3 | employee:2
+(1 row)
+
+SELECT is_of(r, 'employee'), ref_class(r), count(*) FROM refs GROUP BY 1, 2 ORDER BY ref_class(r)::text;
+ is_of | ref_class | count 
+-------+-----------+-------
+ t     | employee  |     2
+ t     | manager   |     2
+ f     | person    |     4
+(3 rows)
+
+-- dropping a class needs no CASCADE; its references simply dangle
+DROP TABLE manager;
+SELECT count(*) FROM refs WHERE ref_exists(r);
+ count 
+-------
+     6
+(1 row)
+

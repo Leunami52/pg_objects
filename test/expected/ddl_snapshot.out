@@ -1,0 +1,238 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s2_key s1_drop s1_rollback s1_keys s1_drop_rc s1_keys
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s2_key: SELECT objects.create_key('snap_base', 'code');
+create_key         
+-------------------
+snap_base_code_hkey
+(1 row)
+
+step s1_drop: DROP TABLE snap_kid;
+ERROR:  schema changes involving classes, references or hierarchy keys need a READ COMMITTED transaction
+step s1_rollback: ROLLBACK;
+step s1_keys: SELECT code, holder FROM snap_base_code_hkey ORDER BY 1;
+code|holder  
+----+--------
+a   |snap_kid
+b   |snap_kid
+(2 rows)
+
+step s1_drop_rc: DROP TABLE snap_kid;
+step s1_keys: SELECT code, holder FROM snap_base_code_hkey ORDER BY 1;
+code|holder
+----+------
+(0 rows)
+
+
+starting permutation: s1_begin s1_alter s1_rollback
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s1_alter: ALTER TABLE snap_kid ADD COLUMN extra int;
+ERROR:  schema changes involving classes, references or hierarchy keys need a READ COMMITTED transaction
+step s1_rollback: ROLLBACK;
+
+starting permutation: s1_begin s1_child s1_rollback
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s1_child: CREATE TABLE snap_other () INHERITS (snap_base);
+ERROR:  schema changes involving classes, references or hierarchy keys need a READ COMMITTED transaction
+step s1_rollback: ROLLBACK;
+
+starting permutation: s1_begin s1_class s1_rollback
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s1_class: SELECT objects.create_class('snap_plain');
+ERROR:  schema changes involving classes, references or hierarchy keys need a READ COMMITTED transaction
+step s1_rollback: ROLLBACK;
+
+starting permutation: s1_begin s1_plain s1_rollback
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s1_plain: ALTER TABLE snap_plain ADD COLUMN y int; CREATE TABLE snap_other (z int); DROP TABLE snap_other;
+step s1_rollback: ROLLBACK;
+
+starting permutation: s1_begin s2_key s1_delete s1_rollback s1_keys
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s2_key: SELECT objects.create_key('snap_base', 'code');
+create_key         
+-------------------
+snap_base_code_hkey
+(1 row)
+
+step s1_delete: DELETE FROM snap_kid WHERE code = 'a';
+ERROR:  hierarchy key "snap_base_code_hkey" was created after this transaction took its snapshot
+step s1_rollback: ROLLBACK;
+step s1_keys: SELECT code, holder FROM snap_base_code_hkey ORDER BY 1;
+code|holder  
+----+--------
+a   |snap_kid
+b   |snap_kid
+(2 rows)
+
+
+starting permutation: s1_begin s2_key s1_insert s1_rollback s1_keys
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s2_key: SELECT objects.create_key('snap_base', 'code');
+create_key         
+-------------------
+snap_base_code_hkey
+(1 row)
+
+step s1_insert: INSERT INTO snap_kid (code) VALUES ('c');
+ERROR:  hierarchy key "snap_base_code_hkey" was created after this transaction took its snapshot
+step s1_rollback: ROLLBACK;
+step s1_keys: SELECT code, holder FROM snap_base_code_hkey ORDER BY 1;
+code|holder  
+----+--------
+a   |snap_kid
+b   |snap_kid
+(2 rows)
+
+
+starting permutation: s2_key s1_begin s2_insert s1_truncate s1_rollback s1_keys
+step s2_key: SELECT objects.create_key('snap_base', 'code');
+create_key         
+-------------------
+snap_base_code_hkey
+(1 row)
+
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s2_insert: INSERT INTO snap_kid (code) VALUES ('z');
+step s1_truncate: TRUNCATE snap_kid;
+ERROR:  TRUNCATE of a table with a hierarchy key needs a READ COMMITTED transaction
+step s1_rollback: ROLLBACK;
+step s1_keys: SELECT code, holder FROM snap_base_code_hkey ORDER BY 1;
+code|holder  
+----+--------
+a   |snap_kid
+b   |snap_kid
+z   |snap_kid
+(3 rows)
+
+
+starting permutation: s2_key s1_begin s2_rekey s1_delete s1_rollback s1_keys
+step s2_key: SELECT objects.create_key('snap_base', 'code');
+create_key         
+-------------------
+snap_base_code_hkey
+(1 row)
+
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s2_rekey: SELECT objects.drop_key('snap_base', 'code'); SELECT objects.create_key('snap_base', 'code');
+drop_key
+--------
+        
+(1 row)
+
+create_key         
+-------------------
+snap_base_code_hkey
+(1 row)
+
+step s1_delete: DELETE FROM snap_kid WHERE code = 'a';
+ERROR:  hierarchy key "snap_base_code_hkey" was created after this transaction took its snapshot
+step s1_rollback: ROLLBACK;
+step s1_keys: SELECT code, holder FROM snap_base_code_hkey ORDER BY 1;
+code|holder  
+----+--------
+a   |snap_kid
+b   |snap_kid
+(2 rows)
+
+
+starting permutation: s1_begin s2_join s1_delete_late s1_rollback s1_keys_late
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s2_join: ALTER TABLE snap_late INHERIT snap_keyed;
+step s1_delete_late: DELETE FROM snap_late WHERE code = 'q';
+ERROR:  table "snap_late" came under hierarchy key "snap_keyed_code_hkey" after this transaction took its snapshot
+step s1_rollback: ROLLBACK;
+step s1_keys_late: SELECT code, holder FROM snap_keyed_code_hkey ORDER BY 1;
+code|holder   
+----+---------
+q   |snap_late
+(1 row)
+
+
+starting permutation: s1_begin s2_join s1_update_late s1_rollback s1_keys_late
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s2_join: ALTER TABLE snap_late INHERIT snap_keyed;
+step s1_update_late: UPDATE snap_late SET code = 'r' WHERE code = 'q';
+ERROR:  table "snap_late" came under hierarchy key "snap_keyed_code_hkey" after this transaction took its snapshot
+step s1_rollback: ROLLBACK;
+step s1_keys_late: SELECT code, holder FROM snap_keyed_code_hkey ORDER BY 1;
+code|holder   
+----+---------
+q   |snap_late
+(1 row)
+
+
+starting permutation: s1_begin s2_new s1_insert_new s1_insert_keyed s1_commit s1_dups
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s2_new: CREATE TABLE snap_new () INHERITS (snap_keyed);
+step s1_insert_new: INSERT INTO snap_new (code) VALUES ('x');
+ERROR:  table "snap_new" came under hierarchy key "snap_keyed_code_hkey" after this transaction took its snapshot
+step s1_insert_keyed: INSERT INTO snap_keyed (code) VALUES ('x');
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+step s1_commit: COMMIT;
+step s1_dups: SELECT code, count(*) FROM snap_keyed GROUP BY code HAVING count(*) > 1;
+code|count
+----+-----
+(0 rows)
+

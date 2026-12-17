@@ -1,0 +1,81 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1b s1ins s2b s2ins s1c s2c s1chk
+step s1b: BEGIN;
+step s1ins: INSERT INTO admin_account VALUES ('k@x', 's1');
+step s2b: BEGIN;
+step s2ins: INSERT INTO guest_account VALUES ('k@x', 's2'); <waiting ...>
+step s1c: COMMIT;
+step s2ins: <... completed>
+ERROR:  duplicate key value violates unique constraint "account_email_hkey_pkey"
+step s2c: COMMIT;
+step s1chk: SELECT email, count(*) FROM account GROUP BY email ORDER BY email;
+email|count
+-----+-----
+k@x  |    1
+old@x|    1
+(2 rows)
+
+
+starting permutation: s1b s1ins s2b s2ins s1r s2c s1chk
+step s1b: BEGIN;
+step s1ins: INSERT INTO admin_account VALUES ('k@x', 's1');
+step s2b: BEGIN;
+step s2ins: INSERT INTO guest_account VALUES ('k@x', 's2'); <waiting ...>
+step s1r: ROLLBACK;
+step s2ins: <... completed>
+step s2c: COMMIT;
+step s1chk: SELECT email, count(*) FROM account GROUP BY email ORDER BY email;
+email|count
+-----+-----
+k@x  |    1
+old@x|    1
+(2 rows)
+
+
+starting permutation: s1b s1upd s2b s2ins s1c s2c s1chk
+step s1b: BEGIN;
+step s1upd: UPDATE account SET email = 'k@x' WHERE email = 'old@x';
+step s2b: BEGIN;
+step s2ins: INSERT INTO guest_account VALUES ('k@x', 's2'); <waiting ...>
+step s1c: COMMIT;
+step s2ins: <... completed>
+ERROR:  duplicate key value violates unique constraint "account_email_hkey_pkey"
+step s2c: COMMIT;
+step s1chk: SELECT email, count(*) FROM account GROUP BY email ORDER BY email;
+email|count
+-----+-----
+k@x  |    1
+(1 row)
+
+
+starting permutation: s1b s1del s2b s2fk s1c s2c s1chk
+step s1b: BEGIN;
+step s1del: DELETE FROM account WHERE email = 'old@x';
+step s2b: BEGIN;
+step s2fk: INSERT INTO session VALUES ('old@x'); <waiting ...>
+step s1c: COMMIT;
+step s2fk: <... completed>
+ERROR:  insert or update on table "session" violates foreign key constraint "session_email_fkey"
+step s2c: COMMIT;
+step s1chk: SELECT email, count(*) FROM account GROUP BY email ORDER BY email;
+email|count
+-----+-----
+(0 rows)
+
+
+starting permutation: s2b s2fk s1b s1del s2c s1c s1chk
+step s2b: BEGIN;
+step s2fk: INSERT INTO session VALUES ('old@x');
+step s1b: BEGIN;
+step s1del: DELETE FROM account WHERE email = 'old@x'; <waiting ...>
+step s2c: COMMIT;
+step s1del: <... completed>
+ERROR:  update or delete on table "account_email_hkey" violates foreign key constraint "session_email_fkey" on table "session"
+step s1c: COMMIT;
+step s1chk: SELECT email, count(*) FROM account GROUP BY email ORDER BY email;
+email|count
+-----+-----
+old@x|    1
+(1 row)
+

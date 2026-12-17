@@ -1,0 +1,18 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1warm s2b s2child s1del s2c s1chk
+step s1warm: DELETE FROM party WHERE name = 'temp';
+step s2b: BEGIN;
+step s2child: CREATE TABLE invoice_x () INHERITS (invoice);
+			  INSERT INTO invoice_x VALUES (5, objects.make_ref('org', 1));
+step s1del: DELETE FROM party WHERE name = 'acme'; <waiting ...>
+step s2c: COMMIT;
+step s1del: <... completed>
+ERROR:  update or delete on table "org" violates checked reference "payer" on table "invoice_x"
+step s1chk: SELECT (SELECT count(*) FROM party) AS parties,
+			         (SELECT count(*) FROM invoice i WHERE NOT objects.ref_exists(i.payer)) AS dangling;
+parties|dangling
+-------+--------
+      1|       0
+(1 row)
+
