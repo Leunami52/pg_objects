@@ -484,12 +484,22 @@ test/dump_restore.sh
 psql -f demo.sql
 ```
 
-The workspace this project lives in carries a private toolchain (see
-`../README.md`): `../tools/server.sh debug|rel start|stop` runs an
-assertion-enabled server (port 54329) or an optimised one (port 54330),
-`./build.sh debug|rel` installs the extension into either, and
-`python3 bench/bench.py [--quick]` reproduces the measurements against the
-optimised server.
+The other tools use `pg_config`, `psql` and `pgbench` from the `PATH` and
+the server named by the usual `PG*` environment variables, connecting as a
+superuser:
+
+* `./build.sh` does a clean build and install.
+* `test/discard.sh` runs the regression suites with cache discarding forced
+  on (about an hour; needs a server built with assertions).
+* `python3 test/fuzz/fuzz.py ddl --seeds 1-20` runs the fuzzer; set
+  `FUZZ_SERVER_LOG` to the server's log file. Use a throwaway server: the
+  fuzzer creates and drops databases and a role, and changes
+  `backtrace_functions`.
+* `python3 bench/bench.py [--quick]` reproduces the measurements; use a
+  server built without assertions.
+
+(`./build.sh debug|rel` and some defaults in these tools refer to a private
+toolchain of the development workspace and are of no use outside it.)
 
 ## Layout
 

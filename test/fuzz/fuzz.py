@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Randomised testing of pg_objects.
 
-Needs only the Python standard library and psql.  Source tools/env.sh first so
-that PGHOST, PGPORT and PATH point at the server under test (use the
-assertion-enabled build).
+Needs only the Python standard library and psql.  PGHOST, PGPORT and PATH
+must point at the server under test (use an assertion-enabled build), and
+FUZZ_SERVER_LOG must name that server's log file, which the fuzzer reads and
+a soak truncates.  The connecting role must be a superuser.
 
   fuzz.py input --seeds 1-20            malformed and odd values of type ref
   fuzz.py ddl   --seeds 1-200           random DDL and DML from several sessions
@@ -36,9 +37,11 @@ import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-WORKSPACE = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
-# the log of the server under test; FUZZ_SERVER_LOG names another server's
-SERVER_LOG = os.environ.get("FUZZ_SERVER_LOG") or os.path.join(WORKSPACE, ".tooling", "log-debug.txt")
+# The development workspace keeps a private toolchain next to the project;
+# without it FUZZ_SERVER_LOG and --work say where things are.
+TOOLING = os.path.normpath(os.path.join(HERE, "..", "..", "..", ".tooling"))
+# the log of the server under test
+SERVER_LOG = os.environ.get("FUZZ_SERVER_LOG") or os.path.join(TOOLING, "log-debug.txt")
 
 CLASSES = ["c0", "c1", "c2", "c3", "c4", "c5", "c6"]
 REFTABS = ["r0", "r1", "r2", "r3"]
@@ -1093,7 +1096,9 @@ def main():
     parser.add_argument("--clients", type=int, default=4)
     parser.add_argument("--steps", type=int, default=400, help="units per session")
     parser.add_argument("--minutes", type=int, default=60, help="soak duration")
-    parser.add_argument("--work", default=os.path.join(WORKSPACE, ".tooling", "fuzz"))
+    parser.add_argument("--work", default=os.path.join(TOOLING, "fuzz") if os.path.isdir(TOOLING)
+                        else os.path.join(HERE, "work"),
+                        help="directory for the rounds' files; the server must be able to read it")
     parser.add_argument("--no-dump", action="store_true", help="skip the dump/restore check")
     parser.add_argument("--steady", action="store_true",
                         help="soak without schema changes; then no session memory may grow at all")
@@ -1109,7 +1114,9 @@ def main():
 
     for variable in ("PGHOST", "PGPORT"):
         if variable not in os.environ:
-            sys.exit("source tools/env.sh first (%s is not set)" % variable)
+            sys.exit("%s is not set: point PGHOST, PGPORT and PATH at the server under test" % variable)
+    if not os.path.isfile(SERVER_LOG):
+        sys.exit("set FUZZ_SERVER_LOG to the log file of the server under test (%s does not exist)" % SERVER_LOG)
     # the server writes COPY files there, and takes absolute paths only
     args.work = os.path.abspath(args.work)
     os.makedirs(args.work, exist_ok=True)

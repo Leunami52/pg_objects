@@ -19,7 +19,7 @@
          }
       }
    },
-   "release_status": "unstable",
+   "release_status": "stable",
    "tags": ["inheritance", "object-relational", "references", "foreign key", "unique"],
    "meta-spec": {
       "version": "1.0.0",

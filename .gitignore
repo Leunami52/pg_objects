@@ -11,3 +11,5 @@ test/regression.out
 __pycache__/
 # working log of the development sessions
 STATUS.md
+# default work directory of the fuzzer outside the development workspace
+test/fuzz/work/

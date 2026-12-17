@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """
-Benchmarks for pg_objects.  Run against the optimised server:
+Benchmarks for pg_objects.  Run against an optimised (non-assert) server
+that has the extension installed:
 
-    ../tools/server.sh rel start && python3 bench/bench.py [--quick]
+    python3 bench/bench.py [--quick]
+
+psql and pgbench are taken from the PATH and the server from the usual PG*
+environment variables (the connecting role must be a superuser).
 
 Writes bench/results.json and prints a Markdown report (bench/RESULTS.md).
 
@@ -22,10 +26,16 @@ import subprocess
 import sys
 
 BENCH = os.path.dirname(os.path.abspath(__file__))
-PROJ = os.path.dirname(os.path.dirname(BENCH))      # workspace root, which holds .tooling
-PGBIN = os.path.join(PROJ, ".tooling", "pg-rel", "bin")
-ENV = dict(os.environ, PGHOST=os.path.join(PROJ, ".tooling", "run"), PGPORT="54330",
-           PGUSER="postgres")
+# The development workspace keeps a private toolchain next to the project;
+# it is used when present.
+TOOLING = os.path.join(os.path.dirname(os.path.dirname(BENCH)), ".tooling")
+if os.path.isdir(os.path.join(TOOLING, "pg-rel", "bin")):
+    PGBIN = os.path.join(TOOLING, "pg-rel", "bin")
+    ENV = dict(os.environ, PGHOST=os.path.join(TOOLING, "run"), PGPORT="54330",
+               PGUSER="postgres")
+else:
+    PGBIN = ""                                      # from the PATH
+    ENV = dict(os.environ)
 QUICK = "--quick" in sys.argv
 N = 200_000 if QUICK else 1_000_000          # objects, and orders
 WIDTHS = [1, 4, 16] if QUICK else [1, 4, 16, 64]

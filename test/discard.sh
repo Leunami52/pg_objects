@@ -7,7 +7,8 @@
 # database of its own, with the row and repetition counts that only add
 # time turned down (planner compares against expected/planner_1.out).
 #
-# usage: . ../tools/env.sh; test/discard.sh [suite ...]      (server running)
+# usage: test/discard.sh [suite ...]
+# (server running; pg_config on the PATH; PGHOST, PGPORT, PGUSER set as needed)
 set -u
 cd "$(dirname "$0")/.."
 PG_REGRESS="$(dirname "$(pg_config --pgxs)")/../test/regress/pg_regress"
