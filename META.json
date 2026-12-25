@@ -1,15 +1,15 @@
 {
    "name": "pg_objects",
    "abstract": "Object identity, typed references and hierarchy-wide constraints for table inheritance",
-   "version": "1.0.0",
+   "version": "1.1.0",
    "maintainer": "Leunami52",
    "license": "postgresql",
    "provides": {
       "pg_objects": {
          "abstract": "Object identity, typed references and hierarchy-wide constraints for table inheritance",
-         "file": "pg_objects--1.0.sql",
+         "file": "pg_objects--1.1.sql",
          "docfile": "README.md",
-         "version": "1.0.0"
+         "version": "1.1.0"
       }
    },
    "prereqs": {

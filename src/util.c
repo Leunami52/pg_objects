@@ -6,7 +6,10 @@
 #include "pg_objects.h"
 
 #include "access/htup_details.h"
+#include "access/relation.h"
 #include "access/table.h"
+#include "access/xact.h"
+#include "access/tableam.h"
 #include "catalog/dependency.h"
 #include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
@@ -20,12 +23,20 @@
 #include "storage/lockdefs.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_type.h"
 #include "commands/trigger.h"
+#include "executor/tuptable.h"
 #include "miscadmin.h"
+#include "nodes/parsenodes.h"
 #include "optimizer/optimizer.h"
+#include "tcop/deparse_utility.h"
 #include "utils/acl.h"
+#include "utils/array.h"
+#include "utils/fmgrprotos.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
+#include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
 /*
@@ -318,15 +329,28 @@ objects_lock_table(PG_FUNCTION_ARGS)
 	locked = list_make1_oid(relid);
 	if (recurse)
 		locked = find_all_inheritors(relid, lockmode, NULL);
-	if (exclusive)
+	if (exclusive || recurse)
 	{
 		ListCell   *lc;
 
+		/* the scans we merely keep at hand do not count */
+		objects_release_idle_scans();
 		foreach(lc, locked)
 		{
 			Oid			member = lfirst_oid(lc);
+			Relation	rel = table_open(member, NoLock);
 
-			if (AfterTriggerPendingOnRel(member))
+			/*
+			 * A statement under way, from which we are called, would go on
+			 * writing rows without the triggers that are to be created.
+			 */
+			if (rel->rd_refcnt > (rel->rd_isnailed ? 2 : 1))
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_IN_USE),
+						 errmsg("cannot change \"%s\" because it is being used by active queries in this session",
+								RelationGetRelationName(rel))));
+			table_close(rel, NoLock);
+			if (exclusive && AfterTriggerPendingOnRel(member))
 				ereport(ERROR,
 						(errcode(ERRCODE_OBJECT_IN_USE),
 						 errmsg("cannot change \"%s\" because it has pending trigger events",
@@ -413,4 +437,295 @@ objects_table_open(Oid relid, LOCKMODE lockmode)
 				(errcode(ERRCODE_UNDEFINED_TABLE),
 				 errmsg("relation with OID %u does not exist", relid)));
 	return rel;
+}
+
+/*
+ * Open a table that the calling trigger's statement is writing to.  The
+ * function below answers a question about its rows without asking for a
+ * privilege, so it does it for tables under change by this transaction only.
+ */
+static Relation
+open_written_table(Oid relid)
+{
+	Relation	rel = try_table_open(relid, AccessShareLock);
+
+	if (rel == NULL || rel->rd_rel->relkind != RELKIND_RELATION ||
+		!CheckRelationLockedByMe(rel, RowExclusiveLock, true))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("this function is for use in triggers of the table it is asked about")));
+	return rel;
+}
+
+PG_FUNCTION_INFO_V1(objects_holds_rows);
+
+/* holds_rows(tbl regclass) -> boolean: does this very table have any row now? */
+Datum
+objects_holds_rows(PG_FUNCTION_ARGS)
+{
+	Relation	rel = open_written_table(PG_GETARG_OID(0));
+	TupleTableSlot *slot = table_slot_create(rel, NULL);
+	TableScanDesc scan;
+	bool		result;
+
+#if PG_VERSION_NUM >= 190000
+	scan = table_beginscan(rel, SnapshotSelf, 0, NULL, SO_NONE);
+#else
+	scan = table_beginscan(rel, SnapshotSelf, 0, NULL);
+#endif
+	result = table_scan_getnextslot(scan, ForwardScanDirection, slot);
+	table_endscan(scan);
+	ExecDropSingleTupleTableSlot(slot);
+	table_close(rel, AccessShareLock);
+	PG_RETURN_BOOL(result);
+}
+
+/*
+ * What an ALTER TABLE did, for the event trigger, which can see it only
+ * afterwards: the commands PostgreSQL has collected while carrying it out.
+ */
+static List *
+altered_with(FunctionCallInfo fcinfo, int nsubtypes, const AlterTableType *subtypes)
+{
+	CollectedCommand *cmd = (CollectedCommand *) PG_GETARG_POINTER(0);
+	List	   *result = NIL;
+	ListCell   *lc;
+
+	if (cmd->type != SCT_AlterTable)
+		return NIL;
+	foreach(lc, cmd->d.alterTable.subcmds)
+	{
+		Node	   *node = ((CollectedATSubcmd *) lfirst(lc))->parsetree;
+
+		if (node == NULL || !IsA(node, AlterTableCmd))
+			continue;
+		for (int i = 0; i < nsubtypes; i++)
+			if (((AlterTableCmd *) node)->subtype == subtypes[i])
+				result = lappend(result, node);
+	}
+	return result;
+}
+
+/*
+ * Did the row version of pg_inherits exist until this transaction, or does it
+ * exist still?  (One that another transaction removed is of no interest, nor
+ * is what never came to be.)
+ */
+static bool
+was_there_before(HeapTuple tup)
+{
+	HeapTupleHeader hdr = tup->t_data;
+	TransactionId xid;
+
+	if (!HeapTupleHeaderXminFrozen(hdr))
+	{
+		xid = HeapTupleHeaderGetXmin(hdr);
+		if (!TransactionIdIsCurrentTransactionId(xid) && !TransactionIdDidCommit(xid))
+			return false;
+	}
+	if ((hdr->t_infomask & HEAP_XMAX_INVALID) != 0 || HEAP_XMAX_IS_LOCKED_ONLY(hdr->t_infomask))
+		return true;
+	xid = HeapTupleHeaderGetUpdateXid(hdr);
+	return TransactionIdIsCurrentTransactionId(xid) || !TransactionIdDidCommit(xid);
+}
+
+/*
+ * The parents the table has or had when this transaction began, or at any
+ * time since: read past the visibility rules, since what a DROP TABLE or
+ * ALTER TABLE ... NO INHERIT has just removed from pg_inherits is still
+ * there until long after the transaction ends.  The table itself may be gone.
+ */
+static List *
+former_parents(Oid relid)
+{
+	Relation	inherits = table_open(InheritsRelationId, AccessShareLock);
+	List	   *result = NIL;
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tup;
+
+	ScanKeyInit(&key, Anum_pg_inherits_inhrelid, BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(relid));
+	scan = systable_beginscan(inherits, InheritsRelidSeqnoIndexId, true, SnapshotAny, 1, &key);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+		if (was_there_before(tup))
+			result = list_append_unique_oid(result, ((Form_pg_inherits) GETSTRUCT(tup))->inhparent);
+	systable_endscan(scan);
+	table_close(inherits, AccessShareLock);
+	return result;
+}
+
+/* The same for all the tables above it, itself included. */
+List *
+objects_former_superclasses(Oid relid)
+{
+	List	   *result = list_make1_oid(relid);
+
+	/* the list grows while we go through it */
+	for (int i = 0; i < list_length(result); i++)
+		result = list_concat_unique_oid(result, former_parents(list_nth_oid(result, i)));
+	return result;
+}
+
+static bool
+has_parent(Oid relid, Oid parent)
+{
+	Relation	inherits = table_open(InheritsRelationId, AccessShareLock);
+	bool		result = false;
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tup;
+
+	ScanKeyInit(&key, Anum_pg_inherits_inhrelid, BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(relid));
+	scan = systable_beginscan(inherits, InheritsRelidSeqnoIndexId, true, NULL, 1, &key);
+	while (!result && HeapTupleIsValid(tup = systable_getnext(scan)))
+		result = ((Form_pg_inherits) GETSTRUCT(tup))->inhparent == parent;
+	systable_endscan(scan);
+	table_close(inherits, AccessShareLock);
+	return result;
+}
+
+static bool
+is_class(Oid relid)
+{
+	Relation	rel = try_relation_open(relid, AccessShareLock);
+	bool		result;
+
+	if (rel == NULL)
+		return false;
+	result = objects_class_info(rel)->self_attno != 0;
+	relation_close(rel, AccessShareLock);
+	return result;
+}
+
+PG_FUNCTION_INFO_V1(objects_leaves_class);
+
+/* leaves_class(pg_ddl_command) -> boolean: ALTER TABLE ... NO INHERIT cls */
+Datum
+objects_leaves_class(PG_FUNCTION_ARGS)
+{
+	static const AlterTableType subtypes[] = {AT_DropInherit};
+	CollectedCommand *cmd = (CollectedCommand *) PG_GETARG_POINTER(0);
+	Oid			relid;
+	List	   *parents;
+	ListCell   *lc;
+
+	if (altered_with(fcinfo, lengthof(subtypes), subtypes) == NIL)
+		PG_RETURN_BOOL(false);
+	relid = cmd->d.alterTable.objectId;
+	parents = former_parents(relid);
+	foreach(lc, parents)
+	{
+		Oid			parent = lfirst_oid(lc);
+
+		if (!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(parent)) ||
+			has_parent(relid, parent))
+			continue;
+		if (is_class(parent))
+			PG_RETURN_BOOL(true);
+	}
+	PG_RETURN_BOOL(false);
+}
+
+PG_FUNCTION_INFO_V1(objects_changes_owner);
+
+/* changes_owner(pg_ddl_command) -> boolean: ALTER TABLE ... OWNER TO */
+Datum
+objects_changes_owner(PG_FUNCTION_ARGS)
+{
+	static const AlterTableType subtypes[] = {AT_ChangeOwner};
+
+	PG_RETURN_BOOL(altered_with(fcinfo, lengthof(subtypes), subtypes) != NIL);
+}
+
+/* Announce a change of the function that there was not. */
+static void
+invalidate_function(Relation pg_proc, Oid funcid)
+{
+	HeapTuple	tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
+
+	if (!HeapTupleIsValid(tup))
+		return;
+	CacheInvalidateHeapTuple(pg_proc, tup, NULL);
+	ReleaseSysCache(tup);
+}
+
+PG_FUNCTION_INFO_V1(objects_replan_dereferences);
+
+/*
+ * replan_dereferences(tbl regclass)
+ *
+ * A cached query notices that a table it names has changed, and is analyzed
+ * again.  One that merely dereferences a class does not name the table; what
+ * it does depend on are the functions it calls, so that is where the news is
+ * made to come from: the function behind the class's cast, and deref().
+ *
+ * Nothing happens for a table that is gone or somebody else's: a command that
+ * changed it took being its owner.
+ */
+Datum
+objects_replan_dereferences(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	LockTarget	target;
+	Relation	pg_proc;
+	HeapTuple	tup;
+
+	/* invalidations are written to the WAL; a standby gets the primary's */
+	PreventCommandDuringRecovery("objects.replan_dereferences()");
+	lock_target_read(relid, &target);
+	if (!target.exists || !has_privs_of_role(GetUserId(), target.owner))
+		PG_RETURN_VOID();
+	pg_proc = table_open(ProcedureRelationId, AccessShareLock);
+	invalidate_function(pg_proc, objects_deref_func_oid());
+	tup = SearchSysCache2(CASTSOURCETARGET, ObjectIdGetDatum(objects_ref_type_oid()),
+						  ObjectIdGetDatum(get_rel_type_id(relid)));
+	if (HeapTupleIsValid(tup))
+	{
+		Oid			castfunc = ((Form_pg_cast) GETSTRUCT(tup))->castfunc;
+
+		ReleaseSysCache(tup);
+		if (OidIsValid(castfunc))
+			invalidate_function(pg_proc, castfunc);
+	}
+	table_close(pg_proc, AccessShareLock);
+
+	/*
+	 * Take the invalidations in, as after any catalog change: a
+	 * subtransaction cannot start while some are waiting.
+	 */
+	(void) GetCurrentCommandId(true);
+	CommandCounterIncrement();
+	PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(objects_recomputed_columns);
+
+/*
+ * recomputed_columns(pg_ddl_command) -> name[]: the columns whose stored
+ * values an ALTER TABLE has replaced or removed without any trigger firing.
+ */
+Datum
+objects_recomputed_columns(PG_FUNCTION_ARGS)
+{
+	static const AlterTableType subtypes[] = {
+		AT_AlterColumnType, AT_DropColumn,
+#if PG_VERSION_NUM >= 170000
+		AT_SetExpression,
+#endif
+	};
+	List	   *cmds = altered_with(fcinfo, lengthof(subtypes), subtypes);
+	Datum	   *names = (Datum *) palloc(sizeof(Datum) * Max(list_length(cmds), 1));
+	int			n = 0;
+	ListCell   *lc;
+
+	foreach(lc, cmds)
+	{
+		AlterTableCmd *cmd = (AlterTableCmd *) lfirst(lc);
+
+		if (cmd->name != NULL)
+			names[n++] = DirectFunctionCall1(namein, CStringGetDatum(cmd->name));
+	}
+	PG_RETURN_ARRAYTYPE_P(construct_array_builtin(names, n, NAMEOID));
 }

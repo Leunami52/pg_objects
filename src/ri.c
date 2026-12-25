@@ -90,6 +90,9 @@ typedef enum RIQueryKind
 	RIQ_FIND_REFERRER_OF_CLASS,
 	RIQ_CASCADE_CLASS,
 	RIQ_SETNULL_CLASS,
+	/* are there any left?  Locks nothing, so that SELECT is enough */
+	RIQ_REMAINS,
+	RIQ_REMAINS_OF_CLASS,
 } RIQueryKind;
 
 /*
@@ -355,6 +358,17 @@ ri_get_plan(Oid relid, AttrNumber attno, RIQueryKind kind)
 							 relname, attname, attname);
 			nargs = 2;
 			break;
+		case RIQ_REMAINS:
+			appendStringInfo(&sql,
+							 "SELECT 1 FROM ONLY %s x WHERE x.%s OPERATOR(" OBJECTS_SCHEMA ".=) $1",
+							 relname, attname);
+			break;
+		case RIQ_REMAINS_OF_CLASS:
+			appendStringInfo(&sql,
+							 "SELECT 1 FROM ONLY %s x WHERE " RI_CLASS_RANGE,
+							 relname, attname, attname);
+			nargs = 2;
+			break;
 		case RIQ_SETNULL_CLASS:
 			appendStringInfo(&sql,
 							 "UPDATE ONLY %s x SET %s = NULL WHERE " RI_CLASS_RANGE,
@@ -374,22 +388,26 @@ ri_get_plan(Oid relid, AttrNumber attno, RIQueryKind kind)
 	if (plan == NULL)
 		elog(ERROR, "SPI_prepare returned %s for %s",
 			 SPI_result_code_string(SPI_result), sql.data);
-	SPI_keepplan(plan);
 	pfree(sql.data);
 
 	/*
 	 * Preparing can run code that comes back here and fills, or removes, the
-	 * entry, so it is looked up again.
+	 * entry, so it is looked up again.  Only when nothing can fail any more
+	 * is the plan made permanent.
 	 */
 	entry = (RIPlanEntry *) hash_search(ri_plan_hash, &key, HASH_ENTER, &found);
 	if (found && entry->plan != NULL)
 		ri_retire_plan(entry->plan);
+	entry->plan = NULL;
+	if (SPI_keepplan(plan) != 0)
+		elog(ERROR, "SPI_keepplan failed");
 	entry->plan = plan;
 	return plan;
 }
 
 /*
- * Run one of our queries.  With detect_new_rows, a transaction-snapshot
+ * Run one of our queries against (relid, attno), a table the caller has
+ * pinned, inside an SPI context.  With detect_new_rows, a transaction-snapshot
  * (REPEATABLE READ or SERIALIZABLE) transaction looks with a fresh snapshot
  * and fails with a serialization error if that reveals rows its own
  * snapshot cannot see - otherwise it could delete an object that a
@@ -400,9 +418,11 @@ ri_get_plan(Oid relid, AttrNumber attno, RIQueryKind kind)
  * built-in RI triggers do.
  */
 static uint64
-ri_execute2(SPIPlanPtr plan, Datum value, Datum value2, Oid relid,
+ri_execute2(Oid relid, AttrNumber attno, RIQueryKind kind, Datum value, Datum value2,
 			bool detect_new_rows, bool fire_triggers, int expect, long limit)
 {
+	SPIPlanPtr	plan;
+	Oid			owner = rel_owner(relid);
 	Snapshot	test_snapshot = InvalidSnapshot;
 	Snapshot	crosscheck_snapshot = InvalidSnapshot;
 	Datum		values[2];
@@ -410,6 +430,8 @@ ri_execute2(SPIPlanPtr plan, Datum value, Datum value2, Oid relid,
 	Oid			save_userid;
 	int			save_sec_context;
 	int			rc;
+	char	   *schema;
+	char	   *schema_after;
 
 	values[0] = value;
 	values[1] = value2;
@@ -421,14 +443,34 @@ ri_execute2(SPIPlanPtr plan, Datum value, Datum value2, Oid relid,
 		crosscheck_snapshot = GetTransactionSnapshot();
 	}
 
+	/*
+	 * The plan last: the table's schema is not locked and can be renamed, and
+	 * the plan, once found valid, should not meet that news before it runs.
+	 */
+	schema = get_namespace_name(get_rel_namespace(relid));
+	plan = ri_get_plan(relid, attno, kind);
 	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-	SetUserIdAndSecContext(rel_owner(relid),
+	SetUserIdAndSecContext(owner,
 						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
 						   SECURITY_NOFORCE_RLS);
 	rc = SPI_execute_snapshot(plan, values, nulls,
 							  test_snapshot, crosscheck_snapshot,
 							  false, fire_triggers, limit);
 	SetUserIdAndSecContext(save_userid, save_sec_context);
+
+	/*
+	 * If it did meet it, the query was parsed again and has looked for the
+	 * table under its old name, where there may be another by now.
+	 */
+	schema_after = get_namespace_name(get_rel_namespace(relid));
+	if (schema == NULL || schema_after == NULL || strcmp(schema, schema_after) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("the schema of table \"%s\" was renamed while references were being checked",
+						get_rel_name(relid)),
+				 errhint("Retry the transaction.")));
+	pfree(schema);
+	pfree(schema_after);
 
 	if (rc < 0)
 		elog(ERROR, "SPI_execute_snapshot returned %s", SPI_result_code_string(rc));
@@ -441,11 +483,32 @@ ri_execute2(SPIPlanPtr plan, Datum value, Datum value2, Oid relid,
 }
 
 static uint64
-ri_execute(SPIPlanPtr plan, Datum value, Oid relid, bool detect_new_rows,
-		   int expect, long limit)
+ri_execute(Oid relid, AttrNumber attno, RIQueryKind kind, Datum value,
+		   bool detect_new_rows, int expect, long limit)
 {
-	return ri_execute2(plan, value, (Datum) 0, relid, detect_new_rows, false,
+	return ri_execute2(relid, attno, kind, value, (Datum) 0, detect_new_rows, false,
 					   expect, limit);
+}
+
+/*
+ * After ON DELETE CASCADE or SET NULL: is the referrer really rid of the
+ * references?  A BEFORE trigger of its own can suppress the action, or a
+ * rule replace it.  Foreign keys leave a dangling reference then; we do not.
+ */
+static void
+ri_verify_action(const Referrer *r, RIQueryKind find, Datum value, Datum value2,
+				 const char *pk_name)
+{
+	if (ri_execute2(r->relid, r->attno, find, value, value2, true, false,
+					SPI_OK_SELECT, 1) == 0)
+		return;
+	ereport(ERROR,
+			(errcode(ERRCODE_FOREIGN_KEY_VIOLATION),
+			 errmsg("references to objects of table \"%s\" remain in \"%s\" of table \"%s\" after its ON DELETE action",
+					pk_name, get_attname(r->relid, r->attno, false),
+					get_rel_name(r->relid)),
+			 errhint("A trigger on table \"%s\" may have suppressed the action.",
+					 get_rel_name(r->relid))));
 }
 
 static char *
@@ -456,46 +519,6 @@ ref_to_cstring(Datum value)
 
 	getTypeOutputInfo(objects_ref_type_oid(), &typoutput, &isvarlena);
 	return OidOutputFunctionCall(typoutput, value);
-}
-
-/*
- * Does the table have an enabled check trigger for updates that name the
- * column?  Then that trigger has the event of such an update, and the
- * recheck trigger leaves it alone.
- */
-static bool
-ri_column_trigger_fires(Relation fk_rel, AttrNumber attno)
-{
-	TriggerDesc *trigdesc;
-	Oid			checkfn = LookupFuncName(list_make2(makeString(OBJECTS_SCHEMA), makeString("ri_check")),
-										 0, NULL, true);
-
-	/*
-	 * Only now, with no catalog access between here and the last use: the
-	 * lookup above can take in an invalidation that rebuilds the relation's
-	 * cache entry, and the descriptor read before it would be freed memory.
-	 */
-	trigdesc = fk_rel->trigdesc;
-	if (trigdesc == NULL || !OidIsValid(checkfn))
-		return false;
-	for (int i = 0; i < trigdesc->numtriggers; i++)
-	{
-		Trigger    *trigger = &trigdesc->triggers[i];
-		bool		fires;
-
-		if (SessionReplicationRole == SESSION_REPLICATION_ROLE_REPLICA)
-			fires = (trigger->tgenabled == TRIGGER_FIRES_ON_REPLICA ||
-					 trigger->tgenabled == TRIGGER_FIRES_ALWAYS);
-		else
-			fires = (trigger->tgenabled == TRIGGER_FIRES_ON_ORIGIN ||
-					 trigger->tgenabled == TRIGGER_FIRES_ALWAYS);
-		if (fires && trigger->tgfoid == checkfn &&
-			TRIGGER_FOR_ROW(trigger->tgtype) && TRIGGER_FOR_AFTER(trigger->tgtype) &&
-			TRIGGER_FOR_UPDATE(trigger->tgtype) && trigger->tgqual == NULL &&
-			trigger->tgnattr == 1 && trigger->tgattr[0] == attno)
-			return true;
-	}
-	return false;
 }
 
 /*
@@ -574,6 +597,44 @@ ri_when_column(FunctionCallInfo fcinfo, Trigger *trigger)
 
 /* ---- ri_check: the referencing side ---- */
 
+/*
+ * Does a row a trigger event tells of still exist with this reference?
+ *
+ * Another trigger, a function in RETURNING or, if the check is deferred, any
+ * later statement can have changed the row again before the event is handled.
+ * If that changed the reference, the change has an event of its own; if it
+ * changed another column, it has none, and this event is the only one.  So it
+ * is the row's current version that counts.
+ */
+static bool
+row_still_has_ref(Relation rel, TupleTableSlot *slot, AttrNumber attno, ObjRef *ref)
+{
+	ItemPointerData tid = slot->tts_tid;
+	TableScanDesc scan;
+	TupleTableSlot *latest;
+	Datum		value;
+	bool		isnull;
+	bool		result;
+
+	if (table_tuple_satisfies_snapshot(rel, slot, SnapshotSelf))
+		return true;
+
+	scan = table_beginscan_tid(rel, SnapshotSelf);
+	table_tuple_get_latest_tid(scan, &tid);
+	table_endscan(scan);
+	if (ItemPointerEquals(&tid, &slot->tts_tid))
+		return false;			/* deleted */
+
+	latest = table_slot_create(rel, NULL);
+	if (!table_tuple_fetch_row_version(rel, &tid, SnapshotSelf, latest))
+		elog(ERROR, "could not fetch the current version of a row of \"%s\"",
+			 RelationGetRelationName(rel));
+	value = slot_getattr(latest, attno, &isnull);
+	result = !isnull && objref_cmp(DatumGetObjRefP(value), ref) == 0;
+	ExecDropSingleTupleTableSlot(latest);
+	return result;
+}
+
 Datum
 objects_ri_check(PG_FUNCTION_ARGS)
 {
@@ -620,7 +681,8 @@ objects_ri_check(PG_FUNCTION_ARGS)
 		 * NEW.col), without a column list.  It exists for updates that
 		 * change the column without naming it (a BEFORE trigger assigning
 		 * to NEW.col), which an UPDATE OF col trigger never sees.  When the
-		 * column was named, the regular trigger has the event.
+		 * column was named too, the reference is checked twice: whether the
+		 * other trigger has seen the event cannot be told for certain here.
 		 */
 		attno = (trigdata->tg_trigger->tgnattr == 0 &&
 				 TRIGGER_FIRED_BY_UPDATE(trigdata->tg_event)) ?
@@ -631,10 +693,6 @@ objects_ri_check(PG_FUNCTION_ARGS)
 					 errmsg("trigger \"%s\" does not identify a reference column",
 							trigdata->tg_trigger->tgname),
 					 errhint("Use objects.reference() to create checked references.")));
-		if (bms_is_member(attno - FirstLowInvalidHeapAttributeNumber,
-						  trigdata->tg_updatedcols) &&
-			ri_column_trigger_fires(fk_rel, attno))
-			return PointerGetDatum(NULL);
 	}
 	newslot = TRIGGER_FIRED_BY_UPDATE(trigdata->tg_event) ?
 		trigdata->tg_newslot : trigdata->tg_trigslot;
@@ -646,18 +704,14 @@ objects_ri_check(PG_FUNCTION_ARGS)
 						NameStr(TupleDescAttr(RelationGetDescr(fk_rel), attno - 1)->attname),
 						RelationGetRelationName(fk_rel))));
 
-	/*
-	 * Nothing to check if the row has since been updated or deleted by this
-	 * same transaction (possible for a deferred check): the successor row
-	 * has its own trigger event.
-	 */
-	if (!table_tuple_satisfies_snapshot(fk_rel, newslot, SnapshotSelf))
-		return PointerGetDatum(NULL);
-
 	value = slot_getattr(newslot, attno, &isnull);
 	if (isnull)
 		return PointerGetDatum(NULL);
 	ref = DatumGetObjRefP(value);
+
+	/* nothing to check if this transaction has since taken it back */
+	if (!row_still_has_ref(fk_rel, newslot, attno, ref))
+		return PointerGetDatum(NULL);
 
 	if (TRIGGER_FIRED_BY_UPDATE(trigdata->tg_event))
 	{
@@ -719,13 +773,11 @@ objects_ri_check(PG_FUNCTION_ARGS)
 
 	if (info != NULL && info->self_attno != 0)
 	{
-		SPIPlanPtr	plan;
-
 		if (ri_pin_table(ref->relid, info->self_attno, RowShareLock))
 		{
 			SPI_connect();
-			plan = ri_get_plan(ref->relid, info->self_attno, RIQ_LOCK_TARGET);
-			nfound = ri_execute(plan, value, ref->relid, false, SPI_OK_SELECT, 1);
+			nfound = ri_execute(ref->relid, info->self_attno, RIQ_LOCK_TARGET,
+								value, false, SPI_OK_SELECT, 1);
 			if (SPI_finish() != SPI_OK_FINISH)
 				elog(ERROR, "SPI_finish failed");
 		}
@@ -992,7 +1044,6 @@ ri_apply_range(Referrer *mine, int nmine, uint64 seen, Datum lo, Datum hi,
 	for (int i = 0; i < nmine; i++)
 	{
 		Referrer   *r = &mine[i];
-		SPIPlanPtr	plan;
 
 		/* the referencing table may be gone */
 		if (!ri_pin_table(r->relid, r->attno,
@@ -1005,16 +1056,18 @@ ri_apply_range(Referrer *mine, int nmine, uint64 seen, Datum lo, Datum hi,
 		switch (r->action)
 		{
 			case RI_ACTION_CASCADE:
-				plan = ri_get_plan(r->relid, r->attno, RIQ_CASCADE_CLASS);
-				(void) ri_execute2(plan, lo, hi, r->relid, true, true, SPI_OK_DELETE, 0);
+				(void) ri_execute2(r->relid, r->attno, RIQ_CASCADE_CLASS, lo, hi,
+								   true, true, SPI_OK_DELETE, 0);
+				ri_verify_action(r, RIQ_REMAINS_OF_CLASS, lo, hi, pk_name);
 				break;
 			case RI_ACTION_SETNULL:
-				plan = ri_get_plan(r->relid, r->attno, RIQ_SETNULL_CLASS);
-				(void) ri_execute2(plan, lo, hi, r->relid, true, true, SPI_OK_UPDATE, 0);
+				(void) ri_execute2(r->relid, r->attno, RIQ_SETNULL_CLASS, lo, hi,
+								   true, true, SPI_OK_UPDATE, 0);
+				ri_verify_action(r, RIQ_REMAINS_OF_CLASS, lo, hi, pk_name);
 				break;
 			default:
-				plan = ri_get_plan(r->relid, r->attno, RIQ_FIND_REFERRER_OF_CLASS);
-				if (ri_execute2(plan, lo, hi, r->relid, true, true, SPI_OK_SELECT, 1) > 0)
+				if (ri_execute2(r->relid, r->attno, RIQ_FIND_REFERRER_OF_CLASS, lo, hi,
+								true, true, SPI_OK_SELECT, 1) > 0)
 					ereport(ERROR,
 							(errcode(ERRCODE_FOREIGN_KEY_VIOLATION),
 							 errmsg("%s table \"%s\" violates checked reference \"%s\" on table \"%s\"",
@@ -1203,12 +1256,13 @@ objects_ri_guard(PG_FUNCTION_ARGS)
 		for (int i = 0; i < nmine; i++)
 		{
 			Referrer   *r = &mine[i];
-			SPIPlanPtr	plan;
 			char		action = is_update ? RI_ACTION_RESTRICT : r->action;
+			bool		has_action;
 
 			/* the referencing table may have been dropped meanwhile */
 			if (get_rel_relkind(r->relid) != RELKIND_RELATION)
 				continue;
+
 			/*
 			 * Each kind of trigger does its own half.  Should the acting
 			 * trigger be missing or disabled, nobody would carry out the
@@ -1218,27 +1272,40 @@ objects_ri_guard(PG_FUNCTION_ARGS)
 			if (!acting && !act_trigger_enabled &&
 				(action == RI_ACTION_CASCADE || action == RI_ACTION_SETNULL))
 				action = RI_ACTION_RESTRICT;
-			if (acting != (action == RI_ACTION_CASCADE || action == RI_ACTION_SETNULL))
-				continue;
-			/* ... or be dropped or renamed right now */
-			if (!ri_pin_table(r->relid, r->attno, acting ? RowExclusiveLock : RowShareLock))
+			has_action = (action == RI_ACTION_CASCADE || action == RI_ACTION_SETNULL);
+
+			/*
+			 * ... or be dropped or renamed right now.  The table is pinned,
+			 * and the declaration confirmed, also if it turns out to be the
+			 * other half's: from here on it cannot change until we are done,
+			 * so that both halves go by the same declaration.  If it could,
+			 * each might leave the reference to the other.
+			 */
+			if (!ri_pin_table(r->relid, r->attno,
+							  acting && has_action ? RowExclusiveLock : RowShareLock))
 				continue;
 			if (!ri_referrer_current(r, seen))
+				continue;
+			if (acting != has_action)
 				continue;
 
 			switch (action)
 			{
 				case RI_ACTION_CASCADE:
-					plan = ri_get_plan(r->relid, r->attno, RIQ_CASCADE);
-					(void) ri_execute(plan, value, r->relid, true, SPI_OK_DELETE, 0);
+					(void) ri_execute(r->relid, r->attno, RIQ_CASCADE, value,
+									  true, SPI_OK_DELETE, 0);
+					ri_verify_action(r, RIQ_REMAINS, value, (Datum) 0,
+									 RelationGetRelationName(pk_rel));
 					break;
 				case RI_ACTION_SETNULL:
-					plan = ri_get_plan(r->relid, r->attno, RIQ_SETNULL);
-					(void) ri_execute(plan, value, r->relid, true, SPI_OK_UPDATE, 0);
+					(void) ri_execute(r->relid, r->attno, RIQ_SETNULL, value,
+									  true, SPI_OK_UPDATE, 0);
+					ri_verify_action(r, RIQ_REMAINS, value, (Datum) 0,
+									 RelationGetRelationName(pk_rel));
 					break;
 				default:
-					plan = ri_get_plan(r->relid, r->attno, RIQ_FIND_REFERRER);
-					if (ri_execute(plan, value, r->relid, true, SPI_OK_SELECT, 1) > 0)
+					if (ri_execute(r->relid, r->attno, RIQ_FIND_REFERRER, value,
+								   true, SPI_OK_SELECT, 1) > 0)
 						ereport(ERROR,
 								(errcode(ERRCODE_FOREIGN_KEY_VIOLATION),
 								 errmsg("update or delete on table \"%s\" violates checked reference \"%s\" on table \"%s\"",
@@ -1276,6 +1343,7 @@ objects_ri_dropped(PG_FUNCTION_ARGS)
 	int			nmine = 0;
 	Datum		lo;
 	Datum		hi;
+	List	   *superclasses;
 
 	if (!OidIsValid(relid) || SearchSysCacheExists1(RELOID, ObjectIdGetDatum(relid)))
 		ereport(ERROR,
@@ -1291,16 +1359,19 @@ objects_ri_dropped(PG_FUNCTION_ARGS)
 	all = get_referrers(&nall);
 
 	/*
-	 * Whose references count?  The table is gone, and with it the means to
-	 * ask whether a referrer was allowed to reference it.  A column with a
-	 * scope can only hold what its CHECK constraint let in, and if the scope
-	 * is someone else's class the owner needs REFERENCES on it.  A column
+	 * Whose references count?  The table is gone, but what it inherited from
+	 * can still be found out.  A column with a scope can only hold what its
+	 * CHECK constraint let in, objects of that class and those below, and if
+	 * it is someone else's class the owner needs REFERENCES on it.  Tables of
+	 * others that have nothing to do with it are not touched: to lock or
+	 * query them could fail, or wait, at their owners' pleasure.  A column
 	 * without a scope does not count.  That is the case when the class the
 	 * column was scoped to has itself just been dropped WITH CASCADE, which
 	 * removes the scope the way it would remove a foreign key and leaves
 	 * the references dangling; without CASCADE such a drop is refused by
 	 * the scope constraint's dependency on the class.
 	 */
+	superclasses = objects_former_superclasses(relid);
 	for (int i = 0; i < nall; i++)
 	{
 		Referrer   *r = &all[i];
@@ -1313,7 +1384,7 @@ objects_ri_dropped(PG_FUNCTION_ARGS)
 			continue;
 		owner = ((Form_pg_class) GETSTRUCT(tup))->relowner;
 		ReleaseSysCache(tup);
-		if (!OidIsValid(r->scope))
+		if (!OidIsValid(r->scope) || !list_member_oid(superclasses, r->scope))
 			counts = false;
 		else if (!rel_owner_if_exists(r->scope, &scope_owner))
 			counts = false;

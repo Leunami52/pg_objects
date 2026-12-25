@@ -13,7 +13,7 @@ set -u
 cd "$(dirname "$0")/.."
 PG_REGRESS="$(dirname "$(pg_config --pgxs)")/../test/regress/pg_regress"
 OUT="${DISCARD_OUT:-test/discard_out}"
-SUITES="${*:-identity deref reference hkey cache planner review}"
+SUITES="${*:-identity deref reference hkey cache planner review hardening review2}"
 rm -rf "$OUT"; mkdir -p "$OUT"
 for s in $SUITES; do
 	mkdir -p "$OUT/$s"

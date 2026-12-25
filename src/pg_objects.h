@@ -85,6 +85,7 @@ extern Oid	objects_is_of_func_oid(void);
 extern Oid	objects_deref_func_oid(void);
 extern ClassInfo *objects_class_info(Relation rel);
 extern uint64 objects_class_generation(Relation rel);
+extern uint64 objects_invalidations(void);
 extern bool objects_is_subclass(Oid relid, Oid ancestor);
 extern List *objects_all_inheritors(Oid relid);
 extern Relation objects_table_open(Oid relid, LOCKMODE lockmode);
@@ -92,7 +93,11 @@ extern Relation objects_table_open(Oid relid, LOCKMODE lockmode);
 /* ---- ri.c ---- */
 extern Oid	objects_column_scope(Oid relid, AttrNumber attno);
 
+/* ---- util.c ---- */
+extern List *objects_former_superclasses(Oid relid);
+
 /* ---- deref.c ---- */
+extern void objects_release_idle_scans(void);
 extern void objects_deref_init(void);
 
 /* ---- rewrite.c ---- */

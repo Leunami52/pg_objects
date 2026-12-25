@@ -88,7 +88,7 @@ CATALOG_RACE = re.compile(r"tuple concurrently (updated|deleted)")
 BACKTRACE_FUNCTIONS = ("ExecGrant_Relation,relation_open,simplify_function,func_volatile,func_parallel,func_strict,"
                        "get_func_rettype,get_func_retset,get_func_leakproof,get_func_nargs,"
                        "get_func_namespace,get_func_name,fmgr_info_cxt_security,"
-                       "lookup_type_cache,get_rel_type_id,has_subclass,BogusFree")
+                       "lookup_type_cache,get_rel_type_id,has_subclass,BogusFree,get_typlenbyval,PrepareInvalidationState")
 
 LOG_DATABASE = re.compile(r"^\S+ \S+ \S+ \[\d+\] (fz_\w+) ")
 EXTENSION_SOURCES = re.compile(r"\b(classinfo|deref|ref|rewrite|ri|util)\.c:\d+")
@@ -99,6 +99,14 @@ LOST = re.compile(r"connection to server was lost|server closed the connection|"
 # One plpgsql block, run as superuser; every violation is one WARNING line
 # starting with INVARIANT.  The checks deliberately avoid the extension's own
 # predicates where plain SQL can serve as an independent oracle.
+# Is there a table, not a class, without a NOT NULL that its parent has?
+NULLABLE_CHILDREN = """
+SELECT EXISTS (SELECT FROM pg_inherits i
+	JOIN pg_attribute p ON p.attrelid = i.inhparent AND p.attnotnull AND NOT p.attisdropped
+	JOIN pg_attribute c ON c.attrelid = i.inhrelid AND c.attname = p.attname AND NOT c.attnotnull
+	WHERE NOT EXISTS (SELECT FROM objects.classes WHERE class = i.inhrelid))
+"""
+
 INVARIANTS = r"""
 SET search_path = public, objects;
 SET pg_objects.deref_join = off;
@@ -487,6 +495,23 @@ class Generator:
             lambda: "GRANT ALL ON %s TO fz_u;" % r.choice([c, t]),
             lambda: "ALTER TABLE %s DISABLE TRIGGER objects_ref_guard_act;" % c,
             lambda: "ALTER TABLE %s ENABLE TRIGGER objects_ref_guard_act;" % c,
+            # changes that would undermine identities or keys: refused
+            lambda: "ALTER TABLE %s ALTER self DROP DEFAULT, NO INHERIT %s;" % (c, p),
+            lambda: "ALTER TABLE %s ALTER self DROP NOT NULL;" % c,
+            lambda: "ALTER TABLE %s ALTER CONSTRAINT %s_self_identity NOT ENFORCED;" % (c, c),
+            lambda: "ALTER TABLE %s SET UNLOGGED;" % r.choice([c, t, c + "_k1_hkey"]),
+            lambda: "ALTER TABLE %s DROP COLUMN k2;" % c,
+            # triggers that change the row again, before and after the key's own
+            lambda: "CREATE OR REPLACE FUNCTION again() RETURNS trigger LANGUAGE plpgsql AS "
+                    "$$ BEGIN IF pg_trigger_depth() < 2 THEN EXECUTE format('UPDATE %%s SET k1 = k1 + 1 "
+                    "WHERE self = $1', tg_relid::regclass) USING new.self; END IF; RETURN NULL; END $$; "
+                    "CREATE TRIGGER %s AFTER INSERT OR UPDATE OF k2 ON %s FOR EACH ROW EXECUTE FUNCTION again();" % (
+                        r.choice(["a_again", "z_again"]), c),
+            lambda: "DROP TRIGGER %s ON %s;" % (r.choice(["a_again", "z_again"]), c),
+            # a new child of a referencing table that brings references along
+            lambda: "BEGIN; CREATE TABLE %s_kid () INHERITS (%s); INSERT INTO %s_kid (t, note) VALUES (%s, 'kid'); COMMIT;" % (
+                t, t, t, self.a_ref()),
+            lambda: "DROP TABLE %s_kid;" % t,
         ]
         return r.choice(choices)()
 
@@ -1038,7 +1063,10 @@ def run_round(mode, seed, args):
 
     if mode != "input" and not args.no_dump:
         must("postgres", "CREATE DATABASE %s_copy" % db)
-        dump = subprocess.run(["pg_dump", "-d", db], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        # FUZZ_PG_DUMP: a pg_dump built without assertions.  That of PostgreSQL
+        # 19.0 fails one on two casts whose target types share a name in
+        # different schemas, which the schema changes here produce.
+        dump = subprocess.run([os.environ.get("FUZZ_PG_DUMP", "pg_dump"), "-d", db], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
         if dump.returncode != 0:
             verdict.problems.append("pg_dump failed: %s" % dump.stderr.decode("utf-8", "replace")[-400:])
         else:
@@ -1048,11 +1076,17 @@ def run_round(mode, seed, args):
             out, timed_out = psql(db + "_copy", script_path=dump_path, timeout=900)
             restore_errors = [line.strip()[:300] for line in out.splitlines()
                               if "ERROR" in line or "FATAL" in line]
-            # PostgreSQL cannot restore a table whose parents came to disagree
-            # on a column default (ALTER TABLE on each parent); nothing of ours
-            core_limit = any("inherits conflicting default values" in line for line in restore_errors)
+            # Two shapes PostgreSQL itself cannot restore: a table whose parents
+            # came to disagree on a column default (ALTER TABLE on each parent),
+            # and, before 18, one that dropped a NOT NULL its parent has
+            core_limit = None
+            if any("inherits conflicting default values" in line for line in restore_errors):
+                core_limit = "conflicting inherited defaults"
+            elif (any("violates not-null constraint" in line for line in restore_errors)
+                  and "\n t\n" in psql(db, sql=NULLABLE_CHILDREN, timeout=120)[0]):
+                core_limit = "a column that is nullable only in the child table"
             if core_limit:
-                verdict.inconclusive = "PostgreSQL cannot restore conflicting inherited defaults"
+                verdict.inconclusive = "PostgreSQL cannot restore " + core_limit
             else:
                 verdict.problems.extend("restore: " + line for line in restore_errors)
             if timed_out:
@@ -1120,8 +1154,10 @@ def main():
     # the server writes COPY files there, and takes absolute paths only
     args.work = os.path.abspath(args.work)
     os.makedirs(args.work, exist_ok=True)
+    # (another run may be doing the same at this moment)
     must("postgres", "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'fz_u') "
-                     "THEN CREATE ROLE fz_u; END IF; END $$")
+                     "THEN CREATE ROLE fz_u; END IF; "
+                     "EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$")
     previous = must("postgres", "SHOW backtrace_functions").splitlines()[2].strip()
     if args.shared:
         if args.mode == "soak":

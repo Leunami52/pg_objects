@@ -32,16 +32,20 @@
 #include "miscadmin.h"
 #include "utils/acl.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_language.h"
 #include "catalog/pg_operator.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "nodes/plannodes.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/planner.h"
 #include "parser/parse_node.h"
 #include "parser/parse_oper.h"
 #include "parser/parse_relation.h"
 #include "parser/parsetree.h"
+#include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
@@ -83,7 +87,52 @@ typedef struct RewriteContext
 	Oid			reftype;
 	Oid			deref_func;
 	Oid			eq_opr;
+	List	   *funcs;			/* functions whose calls became joins */
 } RewriteContext;
+
+/*
+ * Is this the function adopt() makes for the class's cast, word for word?
+ * Only that one is known to do what the join does; a cast somebody defined
+ * by hand, or one whose function still names a renamed class, is called.  So
+ * is one that has been made to run as its owner, or with settings of its own.
+ */
+static bool
+is_class_cast_function(Oid funcid, Oid relid)
+{
+	HeapTuple	tup;
+	Datum		prosrc;
+	bool		isnull;
+	bool		result = false;
+
+	tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
+	if (!HeapTupleIsValid(tup))
+		return false;
+	prosrc = SysCacheGetAttr(PROCOID, tup, Anum_pg_proc_prosrc, &isnull);
+	if (!isnull && ((Form_pg_proc) GETSTRUCT(tup))->prolang == SQLlanguageId &&
+		!((Form_pg_proc) GETSTRUCT(tup))->prosecdef &&
+		heap_attisnull(tup, Anum_pg_proc_proconfig, NULL))
+	{
+		char	   *rel = get_rel_name(relid);
+		char	   *nsp = get_namespace_name(get_rel_namespace(relid));
+
+		if (rel != NULL && nsp != NULL)
+		{
+			char	   *body = psprintf("SELECT " OBJECTS_SCHEMA ".deref($1, NULL::%s)",
+										quote_qualified_identifier(nsp, rel));
+
+			result = (strcmp(TextDatumGetCString(prosrc), body) == 0);
+		}
+	}
+	ReleaseSysCache(tup);
+	return result;
+}
+
+static bool
+may_execute(Oid funcid)
+{
+	return object_aclcheck(ProcedureRelationId, funcid, GetUserId(),
+						   ACL_EXECUTE) == ACLCHECK_OK;
+}
 
 /*
  * Is the node a dereference?  Recognizes both deref(x, NULL::cls) and the
@@ -105,7 +154,8 @@ is_deref_call(Node *node, RewriteContext *cxt, Node **ref_expr, Oid *relid)
 
 	if (fe->funcid == cxt->deref_func)
 	{
-		if (list_length(fe->args) != 2)
+		/* an expression there would have to be evaluated: it may fail */
+		if (list_length(fe->args) != 2 || !IsA(lsecond(fe->args), Const))
 			return false;
 	}
 	else
@@ -129,20 +179,157 @@ is_deref_call(Node *node, RewriteContext *cxt, Node **ref_expr, Oid *relid)
 	typrelid = get_typ_typrelid(fe->funcresulttype);
 	if (!OidIsValid(typrelid) || get_rel_relkind(typrelid) != RELKIND_RELATION)
 		return false;
+	if (fe->funcid != cxt->deref_func && !is_class_cast_function(fe->funcid, typrelid))
+		return false;
+	/* a join calls no function: who may not call it is told so, not served */
+	if (!may_execute(fe->funcid) || !may_execute(cxt->deref_func))
+		return false;
 	*ref_expr = (Node *) linitial(fe->args);
 	*relid = typrelid;
 	return true;
 }
 
 /*
- * May the reference expression be evaluated as a join condition?  It must
- * be a plain function of this query level's rows.
+ * May the reference expression be evaluated as a join condition?
+ *
+ * There it is evaluated for every row of this query level, also for those
+ * that a CASE, a FILTER or a WHERE clause kept away from it.  So it must be a
+ * function of this level's rows that cannot fail: columns, and what merely
+ * selects among them.  Of functions and operators, those marked leakproof
+ * qualify, which by definition raise no error that depends on their
+ * arguments.  Everything not listed is refused.
+ *
+ * A column is not always just that: of a subquery (or view, or CTE) it stands
+ * for an expression, and the planner may put that in its place; the same goes
+ * for a virtual generated column.  So columns are followed to where they are
+ * stored.
  */
 typedef struct JoinableContext
 {
+	Query	   *query;			/* the level the expression belongs to */
 	int			group_rti;
 	bool		has_var;
 } JoinableContext;
+
+static bool not_joinable_walker(Node *node, void *context);
+
+static int
+group_rte_index(Query *query)
+{
+#if PG_VERSION_NUM >= 180000
+	/* from version 18 the grouping expressions live in an entry of their own */
+	ListCell   *lc;
+
+	foreach(lc, query->rtable)
+		if (((RangeTblEntry *) lfirst(lc))->rtekind == RTE_GROUP)
+			return foreach_current_index(lc) + 1;
+#endif
+	return 0;
+}
+
+static bool
+is_virtual_column(Oid relid, AttrNumber attno)
+{
+#if PG_VERSION_NUM >= 180000
+	if (attno > 0)
+		return get_attgenerated(relid, attno) == ATTRIBUTE_GENERATED_VIRTUAL;
+	if (attno == 0)
+	{
+		/* the whole row; the planner has the table locked, or soon will */
+		Relation	rel = try_table_open(relid, AccessShareLock);
+		bool		result;
+
+		if (rel == NULL)
+			return true;
+		result = RelationGetDescr(rel)->constr != NULL &&
+			RelationGetDescr(rel)->constr->has_generated_virtual;
+		table_close(rel, NoLock);
+		return result;
+	}
+#endif
+	return false;
+}
+
+/* May evaluating output column attno of the subquery fail? */
+static bool
+subquery_column_may_fail(Query *subquery, AttrNumber attno)
+{
+	JoinableContext jc = {subquery, 0, false};
+	TargetEntry *tle;
+	ListCell   *lc;
+
+	check_stack_depth();
+	/* the whole row, or something that writes */
+	if (attno <= 0 || subquery->commandType != CMD_SELECT)
+		return true;
+	tle = get_tle_by_resno(subquery->targetList, attno);
+	if (tle == NULL)
+		return true;
+	if (subquery->setOperations == NULL)
+		return not_joinable_walker((Node *) tle->expr, &jc);
+
+	/* UNION and the like: the same column of each of the queries combined */
+	if (!IsA(tle->expr, Var))
+		return true;
+	foreach(lc, subquery->rtable)
+	{
+		RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
+
+		if (rte->rtekind != RTE_SUBQUERY ||
+			subquery_column_may_fail(rte->subquery, attno))
+			return true;
+	}
+	return false;
+}
+
+/* May the column be anything but a value that is stored somewhere? */
+static bool
+column_may_fail(Var *var, JoinableContext *jc)
+{
+	RangeTblEntry *rte = rt_fetch(var->varno, jc->query->rtable);
+	ListCell   *lc;
+
+	switch (rte->rtekind)
+	{
+		case RTE_RELATION:
+			return is_virtual_column(rte->relid, var->varattno);
+		case RTE_NAMEDTUPLESTORE:
+			return false;
+		case RTE_JOIN:
+			if (var->varattno <= 0 || var->varattno > list_length(rte->joinaliasvars))
+				return true;
+			return not_joinable_walker((Node *) list_nth(rte->joinaliasvars, var->varattno - 1), jc);
+		case RTE_SUBQUERY:
+			return subquery_column_may_fail(rte->subquery, var->varattno);
+		case RTE_CTE:
+			if (rte->ctelevelsup != 0 || rte->self_reference)
+				return true;
+			foreach(lc, jc->query->cteList)
+			{
+				CommonTableExpr *cte = (CommonTableExpr *) lfirst(lc);
+
+				if (strcmp(cte->ctename, rte->ctename) == 0)
+					return cte->cterecursive ||
+						subquery_column_may_fail((Query *) cte->ctequery, var->varattno);
+			}
+			return true;
+#if PG_VERSION_NUM >= 180000
+		case RTE_GROUP:
+			/* reached in subqueries only */
+			if (var->varattno <= 0 || var->varattno > list_length(rte->groupexprs))
+				return true;
+			return not_joinable_walker((Node *) list_nth(rte->groupexprs, var->varattno - 1), jc);
+#endif
+		default:
+			return true;
+	}
+}
+
+static bool
+may_fail(Oid funcid, void *context)
+{
+	return !get_func_leakproof(funcid);
+}
 
 static bool
 not_joinable_walker(Node *node, void *context)
@@ -157,35 +344,37 @@ not_joinable_walker(Node *node, void *context)
 			{
 				Var		   *var = (Var *) node;
 
-				if (var->varlevelsup != 0 || var->varno == jc->group_rti)
+				if (var->varlevelsup != 0 || var->varno == jc->group_rti ||
+					column_may_fail(var, jc))
 					return true;
 				jc->has_var = true;
 				return false;
 			}
-		case T_Aggref:
-		case T_GroupingFunc:
-		case T_WindowFunc:
-		case T_SubLink:
-		case T_SubPlan:
-		case T_AlternativeSubPlan:
-		case T_PlaceHolderVar:
-		case T_CurrentOfExpr:
-		case T_SetToDefault:
-		case T_NextValueExpr:
-#if PG_VERSION_NUM >= 170000
-		case T_MergeSupportFunc:
-#endif
-#if PG_VERSION_NUM >= 180000
-		case T_ReturningExpr:
-#endif
-		case T_Query:
-			return true;
 		case T_Param:
-			if (((Param *) node)->paramkind != PARAM_EXTERN)
-				return true;
-			return false;
-		default:
+			return ((Param *) node)->paramkind != PARAM_EXTERN;
+		case T_List:
+		case T_Const:
+		case T_FieldSelect:
+		case T_RelabelType:
+		case T_CollateExpr:
+		case T_CoalesceExpr:
+		case T_CaseExpr:
+		case T_CaseWhen:
+		case T_CaseTestExpr:
+		case T_BoolExpr:
+		case T_NullTest:
+		case T_BooleanTest:
 			break;
+		case T_FuncExpr:
+		case T_OpExpr:
+		case T_DistinctExpr:
+		case T_NullIfExpr:
+		case T_ScalarArrayOpExpr:
+			if (check_functions_in_node(node, may_fail, NULL))
+				return true;
+			break;
+		default:
+			return true;
 	}
 	return expression_tree_walker(node, not_joinable_walker, context);
 }
@@ -193,7 +382,7 @@ not_joinable_walker(Node *node, void *context)
 static bool
 is_joinable(Node *expr, RewriteContext *cxt)
 {
-	JoinableContext jc = {cxt->group_rti, false};
+	JoinableContext jc = {cxt->query, cxt->group_rti, false};
 
 	if (not_joinable_walker(expr, &jc) || !jc.has_var)
 		return false;
@@ -203,11 +392,33 @@ is_joinable(Node *expr, RewriteContext *cxt)
 }
 
 /*
- * Find or add the join that follows ref_expr into class relid.  Returns
- * NULL if the class cannot be joined against.
+ * Does the class still have the attribute as the query knows it?  A query
+ * that dereferences a class need not name it in its range table, so a cached
+ * one is not analyzed again when the class is altered: it may be planned
+ * with the type an attribute had before ALTER COLUMN TYPE, or with one that
+ * has been dropped.  deref() leads to the executor's own check for that; a
+ * Var made from the stale type would have the stored bytes misread.
+ */
+static bool
+field_is_current(Relation rel, FieldSelect *fs)
+{
+	TupleDesc	desc = RelationGetDescr(rel);
+	Form_pg_attribute att;
+
+	if (fs->fieldnum <= 0 || fs->fieldnum > desc->natts)
+		return false;
+	att = TupleDescAttr(desc, fs->fieldnum - 1);
+	return !att->attisdropped && att->atttypid == fs->resulttype &&
+		att->atttypmod == fs->resulttypmod && att->attcollation == fs->resultcollid;
+}
+
+/*
+ * Find or add the join that follows ref_expr into class relid, to read the
+ * attribute that fs selects, or the whole row if fs is NULL.  Returns NULL if
+ * the class cannot be joined against.
  */
 static DerefJoin *
-get_deref_join(RewriteContext *cxt, Node *ref_expr, Oid relid)
+get_deref_join(RewriteContext *cxt, Node *ref_expr, Oid relid, FieldSelect *fs)
 {
 	Query	   *query = cxt->query;
 	ListCell   *lc;
@@ -226,7 +437,17 @@ get_deref_join(RewriteContext *cxt, Node *ref_expr, Oid relid)
 	{
 		dj = (DerefJoin *) lfirst(lc);
 		if (dj->relid == relid && equal(dj->ref_expr, ref_expr))
-			return dj;
+		{
+			bool		current = true;
+
+			if (fs != NULL)
+			{
+				rel = table_open(relid, NoLock);	/* locked below, earlier */
+				current = field_is_current(rel, fs);
+				table_close(rel, NoLock);
+			}
+			return current ? dj : NULL;
+		}
 	}
 
 	if (query->jointree == NULL || query->jointree->fromlist == NIL)
@@ -243,7 +464,7 @@ get_deref_join(RewriteContext *cxt, Node *ref_expr, Oid relid)
 		return NULL;			/* dropped meanwhile: deref() will say so */
 	info = objects_class_info(rel);
 	if (info->self_attno == 0 || !OidIsValid(info->self_index) ||
-		!class_is_joinable(rel))
+		!class_is_joinable(rel) || (fs != NULL && !field_is_current(rel, fs)))
 	{
 		table_close(rel, NoLock);
 		return NULL;
@@ -315,12 +536,54 @@ get_deref_join(RewriteContext *cxt, Node *ref_expr, Oid relid)
 	return dj;
 }
 
+/*
+ * The same call with another reference argument.  The query is our own copy,
+ * so what does not change can be shared.
+ */
+static Node *
+with_ref_argument(FuncExpr *call, Node *ref_expr)
+{
+	FuncExpr   *result = makeNode(FuncExpr);
+
+	memcpy(result, call, sizeof(FuncExpr));
+	result->args = list_copy(call->args);
+	linitial(result->args) = ref_expr;
+	return (Node *) result;
+}
+
+/* An attribute (fs), or the whole row (fs NULL), of the joined class. */
+static Node *
+joined_class_var(RewriteContext *cxt, DerefJoin *dj, FieldSelect *fs, FuncExpr *call)
+{
+	RangeTblEntry *rte = rt_fetch(dj->rti, cxt->query->rtable);
+	RTEPermissionInfo *perminfo = getRTEPermissionInfo(cxt->query->rteperminfos, rte);
+	AttrNumber	attno = (fs != NULL) ? fs->fieldnum : InvalidAttrNumber;
+	Var		   *var;
+
+	if (fs != NULL)
+		var = makeVar(dj->rti, attno, fs->resulttype, fs->resulttypmod,
+					  fs->resultcollid, 0);
+	else
+		var = makeWholeRowVar(rte, dj->rti, 0, false);
+	var->varnullingrels = bms_make_singleton(dj->joinrti);
+	perminfo->selectedCols = bms_add_member(perminfo->selectedCols,
+											attno - FirstLowInvalidHeapAttributeNumber);
+	cxt->funcs = list_append_unique_oid(cxt->funcs, call->funcid);
+	cxt->funcs = list_append_unique_oid(cxt->funcs, cxt->deref_func);
+	return (Node *) var;
+}
+
 static Node *
 deref_mutator(Node *node, void *context)
 {
 	RewriteContext *cxt = (RewriteContext *) context;
+	FieldSelect *fs = NULL;
+	Node	   *call = node;
 	Node	   *ref_expr;
 	Oid			relid;
+
+	check_stack_depth();
+	CHECK_FOR_INTERRUPTS();
 
 	if (node == NULL)
 		return NULL;
@@ -329,60 +592,95 @@ deref_mutator(Node *node, void *context)
 	if (IsA(node, Query))
 		return node;
 
-	/* (x::cls).field */
-	if (IsA(node, FieldSelect) &&
-		is_deref_call((Node *) ((FieldSelect *) node)->arg, cxt, &ref_expr, &relid))
+	/* (x::cls).field, or x::cls as a whole row */
+	if (IsA(node, FieldSelect))
 	{
-		FieldSelect *fs = (FieldSelect *) node;
-		Node	   *inner = deref_mutator(ref_expr, context);
-
-		if (is_joinable(inner, cxt))
-		{
-			DerefJoin  *dj = get_deref_join(cxt, inner, relid);
-
-			if (dj != NULL)
-			{
-				RTEPermissionInfo *perminfo =
-					getRTEPermissionInfo(cxt->query->rteperminfos,
-										 rt_fetch(dj->rti, cxt->query->rtable));
-				Var		   *var = makeVar(dj->rti, fs->fieldnum, fs->resulttype,
-										  fs->resulttypmod, fs->resultcollid, 0);
-
-				var->varnullingrels = bms_make_singleton(dj->joinrti);
-				perminfo->selectedCols =
-					bms_add_member(perminfo->selectedCols,
-								   fs->fieldnum - FirstLowInvalidHeapAttributeNumber);
-				return (Node *) var;
-			}
-		}
-		/* fall through: keep dereferencing, but still rewrite below */
+		fs = (FieldSelect *) node;
+		call = (Node *) fs->arg;
 	}
-	/* x::cls as a whole row */
-	else if (is_deref_call(node, cxt, &ref_expr, &relid))
+	if (is_deref_call(call, cxt, &ref_expr, &relid))
 	{
 		Node	   *inner = deref_mutator(ref_expr, context);
 
 		if (is_joinable(inner, cxt))
 		{
-			DerefJoin  *dj = get_deref_join(cxt, inner, relid);
+			DerefJoin  *dj = get_deref_join(cxt, inner, relid, fs);
 
 			if (dj != NULL)
-			{
-				RangeTblEntry *rte = rt_fetch(dj->rti, cxt->query->rtable);
-				RTEPermissionInfo *perminfo =
-					getRTEPermissionInfo(cxt->query->rteperminfos, rte);
-				Var		   *var = makeWholeRowVar(rte, dj->rti, 0, false);
-
-				var->varnullingrels = bms_make_singleton(dj->joinrti);
-				perminfo->selectedCols =
-					bms_add_member(perminfo->selectedCols,
-								   InvalidAttrNumber - FirstLowInvalidHeapAttributeNumber);
-				return (Node *) var;
-			}
+				return joined_class_var(cxt, dj, fs, (FuncExpr *) call);
 		}
+
+		/*
+		 * Keep dereferencing, with the argument as rewritten: going over it
+		 * again here would double the work at each step of a path.
+		 */
+		call = with_ref_argument((FuncExpr *) call, inner);
+		if (fs != NULL)
+		{
+			FieldSelect *newfs = makeNode(FieldSelect);
+
+			memcpy(newfs, fs, sizeof(FieldSelect));
+			newfs->arg = (Expr *) call;
+			return (Node *) newfs;
+		}
+		return call;
 	}
 
 	return expression_tree_mutator(node, deref_mutator, context);
+}
+
+/*
+ * May the rows of this query come in an order that its author can count on,
+ * by the way PostgreSQL works if not by the SQL standard?  From a sorted
+ * subquery they do (the documentation recommends one to feed ordered input
+ * to an aggregate), and from a function or a list of values.
+ */
+static bool
+has_ordered_input(Query *query)
+{
+	ListCell   *lc;
+
+	check_stack_depth();
+	foreach(lc, query->rtable)
+	{
+		RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
+		Query	   *subquery = NULL;
+
+		switch (rte->rtekind)
+		{
+			case RTE_FUNCTION:
+			case RTE_TABLEFUNC:
+			case RTE_VALUES:
+				return true;
+			case RTE_SUBQUERY:
+				subquery = rte->subquery;
+				break;
+			case RTE_CTE:
+				{
+					ListCell   *lc2;
+
+					/* a recursive query promises no order; one of an outer level may */
+					if (rte->self_reference)
+						break;
+					if (rte->ctelevelsup > 0)
+						return true;
+					foreach(lc2, query->cteList)
+					{
+						CommonTableExpr *cte = (CommonTableExpr *) lfirst(lc2);
+
+						if (strcmp(cte->ctename, rte->ctename) == 0 && !cte->cterecursive)
+							subquery = (Query *) cte->ctequery;
+					}
+					break;
+				}
+			default:
+				break;
+		}
+		if (subquery != NULL && IsA(subquery, Query) &&
+			(subquery->sortClause != NIL || has_ordered_input(subquery)))
+			return true;
+	}
+	return false;
 }
 
 /* Rewrite the dereferences of one query level.  Returns true if any. */
@@ -390,15 +688,20 @@ static bool
 rewrite_one_query(Query *query, RewriteContext *proto)
 {
 	RewriteContext cxt = *proto;
-#if PG_VERSION_NUM >= 180000
-	ListCell   *lc;
-	int			rti = 0;
-#endif
 
 	if (query->commandType != CMD_SELECT || query->setOperations != NULL ||
 		query->rowMarks != NIL || query->hasTargetSRFs ||
 		query->groupingSets != NIL || query->jointree == NULL ||
 		query->jointree->fromlist == NIL)
+		return false;
+
+	/*
+	 * A join need not keep the order of its input.  That matters unless this
+	 * level puts its own result in order and computes nothing before that.
+	 */
+	if ((query->sortClause == NIL || query->hasAggs || query->hasWindowFuncs ||
+		 query->distinctClause != NIL) &&
+		has_ordered_input(query))
 		return false;
 #if PG_VERSION_NUM < 180000
 	/*
@@ -412,16 +715,7 @@ rewrite_one_query(Query *query, RewriteContext *proto)
 
 	cxt.query = query;
 	cxt.joins = NIL;
-	cxt.group_rti = 0;
-#if PG_VERSION_NUM >= 180000
-	/* from version 18 the grouping expressions live in an entry of their own */
-	foreach(lc, query->rtable)
-	{
-		rti++;
-		if (((RangeTblEntry *) lfirst(lc))->rtekind == RTE_GROUP)
-			cxt.group_rti = rti;
-	}
-#endif
+	cxt.group_rti = group_rte_index(query);
 
 	query->targetList = (List *) deref_mutator((Node *) query->targetList, &cxt);
 	query->jointree->quals = deref_mutator(query->jointree->quals, &cxt);
@@ -434,6 +728,7 @@ rewrite_one_query(Query *query, RewriteContext *proto)
 		grte->groupexprs = (List *) deref_mutator((Node *) grte->groupexprs, &cxt);
 	}
 #endif
+	proto->funcs = list_concat_unique_oid(proto->funcs, cxt.funcs);
 	return cxt.joins != NIL;
 }
 
@@ -441,7 +736,39 @@ typedef struct WalkContext
 {
 	RewriteContext *proto;
 	bool		changed;
+	bool		locking;		/* an enclosing level locks rows we refer to */
 } WalkContext;
+
+/* Does the query refer to a level outside itself? */
+static bool
+refers_outward_walker(Node *node, void *context)
+{
+	int			depth = *(int *) context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+		return (int) ((Var *) node)->varlevelsup > depth;
+	if (IsA(node, Aggref) && (int) ((Aggref *) node)->agglevelsup > depth)
+		return true;
+	if (IsA(node, GroupingFunc) && (int) ((GroupingFunc *) node)->agglevelsup > depth)
+		return true;
+	if (IsA(node, Query))
+	{
+		int			inner = depth + 1;
+
+		return query_tree_walker((Query *) node, refers_outward_walker, &inner, 0);
+	}
+	return expression_tree_walker(node, refers_outward_walker, context);
+}
+
+static bool
+refers_outward(Query *query)
+{
+	int			depth = 0;
+
+	return query_tree_walker(query, refers_outward_walker, &depth, 0);
+}
 
 static bool
 rewrite_walker(Node *node, void *context)
@@ -453,10 +780,26 @@ rewrite_walker(Node *node, void *context)
 	if (IsA(node, Query))
 	{
 		Query	   *query = (Query *) node;
+		bool		outer_locking = wc->locking;
+		bool		follows_locked;
+
+		/*
+		 * UPDATE, DELETE, MERGE and SELECT FOR UPDATE look at a row again if
+		 * it was changed while they waited for its lock.  A dereference then
+		 * follows the reference the row holds now, whereas a joined class
+		 * contributes the object it found before.  (The level itself is left
+		 * alone for that reason, too.)  A subquery is concerned if it uses
+		 * columns from outside.
+		 */
+		follows_locked = outer_locking && refers_outward(query);
+		wc->locking = follows_locked || query->rowMarks != NIL ||
+			query->commandType == CMD_UPDATE || query->commandType == CMD_DELETE ||
+			query->commandType == CMD_MERGE;
 
 		/* inner levels first: they only see the range table as written */
 		(void) query_tree_walker(query, rewrite_walker, context, 0);
-		if (rewrite_one_query(query, wc->proto))
+		wc->locking = outer_locking;
+		if (!follows_locked && rewrite_one_query(query, wc->proto))
 			wc->changed = true;
 		return false;
 	}
@@ -483,6 +826,59 @@ mentions_ref_walker(Node *node, void *context)
 		return query_tree_walker((Query *) node, mentions_ref_walker, context, 0);
 	return expression_tree_walker(node, mentions_ref_walker, context);
 }
+
+/*
+ * Tell deref() which attribute of the object is wanted, where the class has
+ * virtual generated columns.  It then computes that one, if it is one of
+ * them, and none that nobody asked for, whose expression may fail: as with a
+ * query on the class.  The type modifier of the NULL that names the class
+ * carries the number; it has no other use there.  (Plans dereferences made
+ * through the class's cast as the call of deref() that is the cast function's
+ * body, which the planner would do as well.)
+ */
+#if PG_VERSION_NUM >= 180000
+static Node *
+narrow_mutator(Node *node, void *context)
+{
+	RewriteContext *cxt = (RewriteContext *) context;
+
+	check_stack_depth();
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, Query))
+		return (Node *) query_tree_mutator((Query *) node, narrow_mutator, context, 0);
+	if (IsA(node, FieldSelect))
+	{
+		FieldSelect *fs = (FieldSelect *) node;
+		Node	   *ref_expr;
+		Oid			relid;
+
+		if (fs->fieldnum > 0 &&
+			is_deref_call((Node *) fs->arg, cxt, &ref_expr, &relid) &&
+			is_virtual_column(relid, 0))
+		{
+			FuncExpr   *old = (FuncExpr *) fs->arg;
+			FieldSelect *newfs = makeNode(FieldSelect);
+			Const	   *model;
+			FuncExpr   *call;
+
+			/* without looking up the type, which may just have been dropped */
+			model = makeConst(old->funcresulttype, fs->fieldnum, InvalidOid,
+							  -1, (Datum) 0, true, false);
+
+			call = makeFuncExpr(cxt->deref_func, old->funcresulttype,
+								list_make2(narrow_mutator(ref_expr, context), model),
+								InvalidOid, InvalidOid, old->funcformat);
+			call->location = old->location;
+			memcpy(newfs, fs, sizeof(FieldSelect));
+			newfs->arg = (Expr *) call;
+			cxt->funcs = list_append_unique_oid(cxt->funcs, old->funcid);
+			return (Node *) newfs;
+		}
+	}
+	return expression_tree_mutator(node, narrow_mutator, context);
+}
+#endif
 
 /*
  * The join must not let anyone see what deref() would refuse.  deref()
@@ -516,18 +912,62 @@ class_is_joinable(Relation rel)
 	return ok;
 }
 
+/* PostgreSQL 19 hands the EXPLAIN state, if any, to the planner */
+#if PG_VERSION_NUM >= 190000
+#define EXPLAIN_PARAM	, ExplainState *es
+#define EXPLAIN_ARG		, es
+#else
+#define EXPLAIN_PARAM
+#define EXPLAIN_ARG
+#endif
+
 static PlannedStmt *
 plan_with_next(Query *parse, const char *query_string, int cursorOptions,
-			   ParamListInfo boundParams)
+			   ParamListInfo boundParams EXPLAIN_PARAM)
 {
 	if (prev_planner_hook)
-		return prev_planner_hook(parse, query_string, cursorOptions, boundParams);
-	return standard_planner(parse, query_string, cursorOptions, boundParams);
+		return prev_planner_hook(parse, query_string, cursorOptions, boundParams EXPLAIN_ARG);
+	return standard_planner(parse, query_string, cursorOptions, boundParams EXPLAIN_ARG);
+}
+
+/* Note what a plan of ours depends on besides what is in it. */
+static PlannedStmt *
+finish_plan(PlannedStmt *plan, List *funcs)
+{
+	ListCell   *lc;
+
+	/* what we do depends on what the user may read and call */
+	plan->dependsOnRole = true;
+
+	/*
+	 * The functions that were replaced do not appear in the plan, but it is
+	 * void when one of them is changed or its privileges are.
+	 */
+	foreach(lc, funcs)
+	{
+		PlanInvalItem *item = makeNode(PlanInvalItem);
+
+		item->cacheId = PROCOID;
+		item->hashValue = GetSysCacheHashValue1(PROCOID, ObjectIdGetDatum(lfirst_oid(lc)));
+		plan->invalItems = lappend(plan->invalItems, item);
+	}
+	return plan;
+}
+
+static bool
+is_cheaper(const PlannedStmt *a, const PlannedStmt *b)
+{
+#if PG_VERSION_NUM >= 180000
+	/* since version 18 the enable_* settings do not show in the cost */
+	if (a->planTree->disabled_nodes != b->planTree->disabled_nodes)
+		return a->planTree->disabled_nodes < b->planTree->disabled_nodes;
+#endif
+	return a->planTree->total_cost < b->planTree->total_cost;
 }
 
 static PlannedStmt *
 objects_planner(Query *parse, const char *query_string, int cursorOptions,
-				ParamListInfo boundParams)
+				ParamListInfo boundParams EXPLAIN_PARAM)
 {
 	Oid			reftype;
 	Query	   *joined;
@@ -536,10 +976,9 @@ objects_planner(Query *parse, const char *query_string, int cursorOptions,
 	PlannedStmt *plain_plan;
 	PlannedStmt *join_plan;
 
-	if (deref_join_mode == DEREF_JOIN_OFF ||
-		!OidIsValid(reftype = objects_ref_type_oid()) ||
+	if (!OidIsValid(reftype = objects_ref_type_oid()) ||
 		!query_tree_walker(parse, mentions_ref_walker, &reftype, 0))
-		return plan_with_next(parse, query_string, cursorOptions, boundParams);
+		return plan_with_next(parse, query_string, cursorOptions, boundParams EXPLAIN_ARG);
 
 	memset(&proto, 0, sizeof(proto));
 	proto.reftype = reftype;
@@ -548,32 +987,46 @@ objects_planner(Query *parse, const char *query_string, int cursorOptions,
 											   makeString("=")),
 									reftype, reftype);
 	if (!OidIsValid(proto.eq_opr))
-		return plan_with_next(parse, query_string, cursorOptions, boundParams);
+		return plan_with_next(parse, query_string, cursorOptions, boundParams EXPLAIN_ARG);
+
+#if PG_VERSION_NUM >= 180000
+	parse = query_tree_mutator(parse, narrow_mutator, &proto, 0);
+#endif
+
+	/*
+	 * No joins in a cursor's query: UPDATE ... WHERE CURRENT OF finds its row
+	 * in a plan that scans the table, not in one that joins it.  (Cursors are
+	 * planned for a fast start, which suits dereferencing anyway.)
+	 */
+	if (deref_join_mode == DEREF_JOIN_OFF ||
+		(cursorOptions & CURSOR_OPT_FAST_PLAN) != 0)
+	{
+		plain_plan = plan_with_next(parse, query_string, cursorOptions, boundParams EXPLAIN_ARG);
+		return finish_plan(plain_plan, proto.funcs);
+	}
 
 	joined = copyObject(parse);
 	wc.proto = &proto;
 	wc.changed = false;
+	wc.locking = false;
 	(void) rewrite_walker((Node *) joined, &wc);
 	if (!wc.changed)
 	{
-		plain_plan = plan_with_next(parse, query_string, cursorOptions, boundParams);
-		plain_plan->dependsOnRole = true;
-		return plain_plan;
+		plain_plan = plan_with_next(parse, query_string, cursorOptions, boundParams EXPLAIN_ARG);
+		return finish_plan(plain_plan, proto.funcs);
 	}
 
 	if (deref_join_mode == DEREF_JOIN_ON)
 	{
-		join_plan = plan_with_next(joined, query_string, cursorOptions, boundParams);
-		join_plan->dependsOnRole = true;
-		return join_plan;
+		join_plan = plan_with_next(joined, query_string, cursorOptions, boundParams EXPLAIN_ARG);
+		return finish_plan(join_plan, proto.funcs);
 	}
 
-	plain_plan = plan_with_next(parse, query_string, cursorOptions, boundParams);
-	join_plan = plan_with_next(joined, query_string, cursorOptions, boundParams);
-	plain_plan->dependsOnRole = true;
-	join_plan->dependsOnRole = true;
-	return (join_plan->planTree->total_cost < plain_plan->planTree->total_cost) ?
-		join_plan : plain_plan;
+	plain_plan = plan_with_next(parse, query_string, cursorOptions, boundParams EXPLAIN_ARG);
+	join_plan = plan_with_next(joined, query_string, cursorOptions, boundParams EXPLAIN_ARG);
+	if (is_cheaper(join_plan, plain_plan))
+		return finish_plan(join_plan, proto.funcs);
+	return finish_plan(plain_plan, proto.funcs);
 }
 
 void

@@ -31,7 +31,13 @@ SELECT tableoid::regclass, * FROM person ORDER BY self;
 CREATE TABLE manager (reports int) INHERITS (employee);
 INSERT INTO manager (name, salary, reports) VALUES ('cy', 99, 3);
 INSERT INTO person (name) VALUES ('dee');
-\d manager
+-- (queries rather than \d, whose layout differs between versions of psql)
+SELECT a.attname, a.atttypid::regtype, a.attnotnull, pg_get_expr(d.adbin, d.adrelid) AS default
+FROM pg_attribute a LEFT JOIN pg_attrdef d ON (d.adrelid, d.adnum) = (a.attrelid, a.attnum)
+WHERE a.attrelid = 'manager'::regclass AND a.attnum > 0 ORDER BY a.attnum;
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+WHERE conrelid = 'manager'::regclass AND contype <> 'n' ORDER BY conname;
+SELECT inhparent::regclass FROM pg_inherits WHERE inhrelid = 'manager'::regclass;
 SELECT tableoid::regclass, name, self FROM person ORDER BY self;
 SELECT * FROM classes ORDER BY class::text;
 SELECT * FROM subclasses('person');

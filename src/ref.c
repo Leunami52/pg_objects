@@ -12,6 +12,7 @@
 #include "common/hashfn.h"
 #include "libpq/pqformat.h"
 #include "nodes/miscnodes.h"
+#include "replication/logicalworker.h"
 #include "utils/builtins.h"
 #include "utils/syscache.h"
 #include "utils/fmgrprotos.h"
@@ -186,7 +187,17 @@ objref_get_id(PG_FUNCTION_ARGS)
 Datum
 objref_is_self(PG_FUNCTION_ARGS)
 {
-	PG_RETURN_BOOL(PG_GETARG_OBJREF_P(0)->relid == PG_GETARG_OID(1));
+	Oid			tableoid = PG_GETARG_OID(1);
+
+	/*
+	 * The apply worker of a subscription checks the constraints of a row it
+	 * replicates without telling which table the row is for: tableoid is 0
+	 * there.  The publisher has checked the row, and the reference named its
+	 * table when it was read in.  Nowhere else is that an answer.
+	 */
+	if (!OidIsValid(tableoid) && IsLogicalWorker())
+		PG_RETURN_BOOL(true);
+	PG_RETURN_BOOL(PG_GETARG_OBJREF_P(0)->relid == tableoid);
 }
 
 /* is_of(ref, regclass): is the object an instance of the class or a subclass? */

@@ -304,6 +304,13 @@ objects_class_info(Relation rel)
 }
 
 /* Just the generation: a cheap way to learn whether cached state is stale. */
+/* Changes with every invalidation of any relation's catalog entries. */
+uint64
+objects_invalidations(void)
+{
+	return inval_counter;
+}
+
 uint64
 objects_class_generation(Relation rel)
 {

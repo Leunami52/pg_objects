@@ -1,0 +1,53 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1b s1child s2delb s1ins s1c s1chk
+step s1b: BEGIN;
+step s1child: CREATE TABLE use1_c () INHERITS (use1);
+step s2delb: DELETE FROM thing WHERE name = 'b'; <waiting ...>
+step s1ins: INSERT INTO use1_c SELECT 1, self FROM thing WHERE name = 'a';
+step s1c: COMMIT;
+step s2delb: <... completed>
+step s1chk: SELECT (SELECT count(*) FROM thing) AS things,
+			         (SELECT count(*) FROM use1 u WHERE NOT objects.ref_exists(u.what)) AS dangling;
+things|dangling
+------+--------
+     1|       0
+(1 row)
+
+
+starting permutation: s1b s1child s1ins s2del s1c s1chk
+step s1b: BEGIN;
+step s1child: CREATE TABLE use1_c () INHERITS (use1);
+step s1ins: INSERT INTO use1_c SELECT 1, self FROM thing WHERE name = 'a';
+step s2del: DELETE FROM thing WHERE name = 'a'; <waiting ...>
+step s1c: COMMIT;
+step s2del: <... completed>
+ERROR:  update or delete on table "thing" violates checked reference "what" on table "use1_c"
+step s1chk: SELECT (SELECT count(*) FROM thing) AS things,
+			         (SELECT count(*) FROM use1 u WHERE NOT objects.ref_exists(u.what)) AS dangling;
+things|dangling
+------+--------
+     2|       0
+(1 row)
+
+
+starting permutation: s1fill s2b s2del s1unref s2c s1chk
+step s1fill: INSERT INTO both_uses SELECT 1, self FROM thing WHERE name = 'a';
+step s2b: BEGIN; SET CONSTRAINTS ALL DEFERRED;
+step s2del: DELETE FROM thing WHERE name = 'a';
+step s1unref: SELECT objects.unreference('use1', 'what'); <waiting ...>
+step s2c: COMMIT;
+ERROR:  update or delete on table "thing" violates checked reference "what" on table "both_uses"
+step s1unref: <... completed>
+unreference
+-----------
+           
+(1 row)
+
+step s1chk: SELECT (SELECT count(*) FROM thing) AS things,
+			         (SELECT count(*) FROM use1 u WHERE NOT objects.ref_exists(u.what)) AS dangling;
+things|dangling
+------+--------
+     2|       0
+(1 row)
+

@@ -1,0 +1,201 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1b s1ins s2b s2del s1c s2c s1chk
+step s1b: BEGIN;
+step s1ins: INSERT INTO invoice VALUES (1, objects.make_ref('org', 1));
+step s2b: BEGIN;
+step s2del: DELETE FROM party WHERE name = 'acme'; <waiting ...>
+step s1c: COMMIT;
+step s2del: <... completed>
+ERROR:  update or delete on table "org" violates checked reference "payer" on table "invoice"
+step s2c: COMMIT;
+step s1chk: SELECT (SELECT count(*) FROM invoice i WHERE i.payer IS NOT NULL AND NOT objects.ref_exists(i.payer)) AS dangling_invoices,
+			         (SELECT count(*) FROM memo m WHERE NOT objects.ref_exists(m.about)) AS dangling_memos;
+dangling_invoices|dangling_memos
+-----------------+--------------
+                0|             0
+(1 row)
+
+
+starting permutation: s1b s1ins s2b s2del s1r s2c s1chk
+step s1b: BEGIN;
+step s1ins: INSERT INTO invoice VALUES (1, objects.make_ref('org', 1));
+step s2b: BEGIN;
+step s2del: DELETE FROM party WHERE name = 'acme'; <waiting ...>
+step s1r: ROLLBACK;
+step s2del: <... completed>
+step s2c: COMMIT;
+step s1chk: SELECT (SELECT count(*) FROM invoice i WHERE i.payer IS NOT NULL AND NOT objects.ref_exists(i.payer)) AS dangling_invoices,
+			         (SELECT count(*) FROM memo m WHERE NOT objects.ref_exists(m.about)) AS dangling_memos;
+dangling_invoices|dangling_memos
+-----------------+--------------
+                0|             0
+(1 row)
+
+
+starting permutation: s1b s1upd s2b s2del s1c s2c s1chk
+step s1b: BEGIN;
+step s1upd: UPDATE invoice SET payer = objects.make_ref('org', 1) WHERE id = 0;
+step s2b: BEGIN;
+step s2del: DELETE FROM party WHERE name = 'acme'; <waiting ...>
+step s1c: COMMIT;
+step s2del: <... completed>
+ERROR:  update or delete on table "org" violates checked reference "payer" on table "invoice"
+step s2c: COMMIT;
+step s1chk: SELECT (SELECT count(*) FROM invoice i WHERE i.payer IS NOT NULL AND NOT objects.ref_exists(i.payer)) AS dangling_invoices,
+			         (SELECT count(*) FROM memo m WHERE NOT objects.ref_exists(m.about)) AS dangling_memos;
+dangling_invoices|dangling_memos
+-----------------+--------------
+                0|             0
+(1 row)
+
+
+starting permutation: s2b s2del s1b s1ins s2c s1c s1chk
+step s2b: BEGIN;
+step s2del: DELETE FROM party WHERE name = 'acme';
+step s1b: BEGIN;
+step s1ins: INSERT INTO invoice VALUES (1, objects.make_ref('org', 1)); <waiting ...>
+step s2c: COMMIT;
+step s1ins: <... completed>
+ERROR:  insert or update on table "invoice" violates checked reference "payer"
+step s1c: COMMIT;
+step s1chk: SELECT (SELECT count(*) FROM invoice i WHERE i.payer IS NOT NULL AND NOT objects.ref_exists(i.payer)) AS dangling_invoices,
+			         (SELECT count(*) FROM memo m WHERE NOT objects.ref_exists(m.about)) AS dangling_memos;
+dangling_invoices|dangling_memos
+-----------------+--------------
+                0|             0
+(1 row)
+
+
+starting permutation: s2b s2del s1b s1ins s2r s1c s1chk
+step s2b: BEGIN;
+step s2del: DELETE FROM party WHERE name = 'acme';
+step s1b: BEGIN;
+step s1ins: INSERT INTO invoice VALUES (1, objects.make_ref('org', 1)); <waiting ...>
+step s2r: ROLLBACK;
+step s1ins: <... completed>
+step s1c: COMMIT;
+step s1chk: SELECT (SELECT count(*) FROM invoice i WHERE i.payer IS NOT NULL AND NOT objects.ref_exists(i.payer)) AS dangling_invoices,
+			         (SELECT count(*) FROM memo m WHERE NOT objects.ref_exists(m.about)) AS dangling_memos;
+dangling_invoices|dangling_memos
+-----------------+--------------
+                0|             0
+(1 row)
+
+
+starting permutation: s2brr s1b s1ins s1c s2del s2c s1chk
+step s2brr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM invoice;
+count
+-----
+    1
+(1 row)
+
+step s1b: BEGIN;
+step s1ins: INSERT INTO invoice VALUES (1, objects.make_ref('org', 1));
+step s1c: COMMIT;
+step s2del: DELETE FROM party WHERE name = 'acme';
+ERROR:  update or delete on table "org" violates checked reference "payer" on table "invoice"
+step s2c: COMMIT;
+step s1chk: SELECT (SELECT count(*) FROM invoice i WHERE i.payer IS NOT NULL AND NOT objects.ref_exists(i.payer)) AS dangling_invoices,
+			         (SELECT count(*) FROM memo m WHERE NOT objects.ref_exists(m.about)) AS dangling_memos;
+dangling_invoices|dangling_memos
+-----------------+--------------
+                0|             0
+(1 row)
+
+
+starting permutation: s2bser s1b s1ins s1c s2del s2c s1chk
+step s2bser: BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM invoice;
+count
+-----
+    1
+(1 row)
+
+step s1b: BEGIN;
+step s1ins: INSERT INTO invoice VALUES (1, objects.make_ref('org', 1));
+step s1c: COMMIT;
+step s2del: DELETE FROM party WHERE name = 'acme';
+ERROR:  update or delete on table "org" violates checked reference "payer" on table "invoice"
+step s2c: COMMIT;
+step s1chk: SELECT (SELECT count(*) FROM invoice i WHERE i.payer IS NOT NULL AND NOT objects.ref_exists(i.payer)) AS dangling_invoices,
+			         (SELECT count(*) FROM memo m WHERE NOT objects.ref_exists(m.about)) AS dangling_memos;
+dangling_invoices|dangling_memos
+-----------------+--------------
+                0|             0
+(1 row)
+
+
+starting permutation: s1brr s2b s2del s2c s1ins s1c s1chk
+step s1brr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM invoice;
+count
+-----
+    1
+(1 row)
+
+step s2b: BEGIN;
+step s2del: DELETE FROM party WHERE name = 'acme';
+step s2c: COMMIT;
+step s1ins: INSERT INTO invoice VALUES (1, objects.make_ref('org', 1));
+ERROR:  could not serialize access due to concurrent delete
+step s1c: COMMIT;
+step s1chk: SELECT (SELECT count(*) FROM invoice i WHERE i.payer IS NOT NULL AND NOT objects.ref_exists(i.payer)) AS dangling_invoices,
+			         (SELECT count(*) FROM memo m WHERE NOT objects.ref_exists(m.about)) AS dangling_memos;
+dangling_invoices|dangling_memos
+-----------------+--------------
+                0|             0
+(1 row)
+
+
+starting permutation: s1b s1memo s2b s2del s1c s2c s1chk
+step s1b: BEGIN;
+step s1memo: INSERT INTO memo VALUES (objects.make_ref('org', 1));
+step s2b: BEGIN;
+step s2del: DELETE FROM party WHERE name = 'acme'; <waiting ...>
+step s1c: COMMIT;
+step s2del: <... completed>
+step s2c: COMMIT;
+step s1chk: SELECT (SELECT count(*) FROM invoice i WHERE i.payer IS NOT NULL AND NOT objects.ref_exists(i.payer)) AS dangling_invoices,
+			         (SELECT count(*) FROM memo m WHERE NOT objects.ref_exists(m.about)) AS dangling_memos;
+dangling_invoices|dangling_memos
+-----------------+--------------
+                0|             0
+(1 row)
+
+
+starting permutation: s2b s2del s1b s1memo s2c s1c s1chk
+step s2b: BEGIN;
+step s2del: DELETE FROM party WHERE name = 'acme';
+step s1b: BEGIN;
+step s1memo: INSERT INTO memo VALUES (objects.make_ref('org', 1)); <waiting ...>
+step s2c: COMMIT;
+step s1memo: <... completed>
+ERROR:  insert or update on table "memo" violates checked reference "about"
+step s1c: COMMIT;
+step s1chk: SELECT (SELECT count(*) FROM invoice i WHERE i.payer IS NOT NULL AND NOT objects.ref_exists(i.payer)) AS dangling_invoices,
+			         (SELECT count(*) FROM memo m WHERE NOT objects.ref_exists(m.about)) AS dangling_memos;
+dangling_invoices|dangling_memos
+-----------------+--------------
+                0|             0
+(1 row)
+
+
+starting permutation: s2brr s1b s1memo s1c s2del s2c s1chk
+step s2brr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM invoice;
+count
+-----
+    1
+(1 row)
+
+step s1b: BEGIN;
+step s1memo: INSERT INTO memo VALUES (objects.make_ref('org', 1));
+step s1c: COMMIT;
+step s2del: DELETE FROM party WHERE name = 'acme';
+ERROR:  could not serialize access due to concurrent update
+step s2c: COMMIT;
+step s1chk: SELECT (SELECT count(*) FROM invoice i WHERE i.payer IS NOT NULL AND NOT objects.ref_exists(i.payer)) AS dangling_invoices,
+			         (SELECT count(*) FROM memo m WHERE NOT objects.ref_exists(m.about)) AS dangling_memos;
+dangling_invoices|dangling_memos
+-----------------+--------------
+                0|             0
+(1 row)
+

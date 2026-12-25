@@ -1,5 +1,5 @@
 comment = 'object identity, typed references and hierarchy-wide constraints for table inheritance'
-default_version = '1.0'
+default_version = '1.1'
 module_pathname = '$libdir/pg_objects'
 relocatable = false
 schema = objects

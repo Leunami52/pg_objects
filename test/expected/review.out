@@ -110,7 +110,7 @@ UPDATE employee SET name = 'Ann' WHERE name = 'Bob';
 ERROR:  duplicate key value violates unique constraint "person_email_hkey_pkey"
 DETAIL:  Key (email)=(ann@x) already exists.
 CONTEXT:  SQL statement "UPDATE rv.person_email_hkey k SET email = NEW.email WHERE k.email OPERATOR(pg_catalog.=) OLD.email AND k.holder = TG_RELID"
-PL/pgSQL function rv.person_email_hkey_sync() line 37 at SQL statement
+PL/pgSQL function rv.person_email_hkey_sync() line 47 at SQL statement
 UPDATE employee SET name = 'Robert' WHERE name = 'Bob';
 SELECT email, holder FROM person_email_hkey ORDER BY 1;
   email   |  holder  
@@ -146,13 +146,13 @@ ERROR:  class "manager" cannot be removed from its hierarchy
 HINT:  Create a new table and move the rows instead.
 CREATE TEMP TABLE temp_person () INHERITS (person);
 ERROR:  temporary or unlogged table "temp_person" cannot be a class
-CONTEXT:  PL/pgSQL function objects.adopt(regclass) line 23 at RAISE
+CONTEXT:  PL/pgSQL function objects.adopt(regclass) line 24 at RAISE
 SQL statement "SELECT objects.adopt(r.objid::regclass)"
-PL/pgSQL function objects.on_ddl() line 68 at PERFORM
+PL/pgSQL function objects.on_ddl() line 132 at PERFORM
 CREATE TEMP TABLE temp_class (x int);
 SELECT create_class('temp_class');
 ERROR:  temporary or unlogged table "temp_class" cannot be a class
-CONTEXT:  PL/pgSQL function objects.create_class(regclass,name) line 26 at RAISE
+CONTEXT:  PL/pgSQL function objects.create_class(regclass,name) line 27 at RAISE
 -- with an action, dropping applies it; the dropped table's keys are forgotten
 SELECT unreference('company', 'ceo');
  unreference 
@@ -187,7 +187,7 @@ INSERT INTO review_s.contractor (name, email) VALUES ('Dup', 'ann@x');
 ERROR:  duplicate key value violates unique constraint "person_email_hkey_pkey"
 DETAIL:  Key (email)=(ann@x) already exists.
 CONTEXT:  SQL statement "INSERT INTO rv.person_email_hkey (email, holder) VALUES (NEW.email, TG_RELID)"
-PL/pgSQL function rv.person_email_hkey_sync() line 29 at SQL statement
+PL/pgSQL function rv.person_email_hkey_sync() line 39 at SQL statement
 SELECT self, (self::person).name FROM review_s.contractor;
          self          | name 
 -----------------------+------
@@ -270,7 +270,7 @@ INSERT INTO kid VALUES ('x');
 ERROR:  duplicate key value violates unique constraint "ääääääääääääääääää_48f642_hkey_pkey"
 DETAIL:  Key (e)=(x) already exists.
 CONTEXT:  SQL statement "INSERT INTO rv."ääääääääääääääääää_48f642_hkey" (e, holder) VALUES (NEW.e, TG_RELID)"
-PL/pgSQL function rv."ääääääääääääääääää_48f642_hkey_sync"() line 29 at SQL statement
+PL/pgSQL function rv."ääääääääääääääääää_48f642_hkey_sync"() line 39 at SQL statement
 CREATE TABLE lt (xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx_one ref, xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx_two ref);
 SELECT reference('lt', 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx_one', 'company');
  reference 
@@ -575,7 +575,7 @@ RESET pg_objects.deref_join;
 CREATE UNLOGGED TABLE ucls (x int);
 SELECT create_class('ucls');
 ERROR:  temporary or unlogged table "rv.ucls" cannot be a class
-CONTEXT:  PL/pgSQL function objects.create_class(regclass,name) line 26 at RAISE
+CONTEXT:  PL/pgSQL function objects.create_class(regclass,name) line 27 at RAISE
 CREATE TEMP TABLE tref (r ref);
 SELECT reference('tref', 'r', '"Animal"');
 ERROR:  a temporary table cannot hold checked references
@@ -597,7 +597,7 @@ INSERT INTO "Dog" (tag, "Chip") VALUES ('ghost', 'c10');
 ERROR:  duplicate key value violates unique constraint "Animal_tag_hkey_pkey"
 DETAIL:  Key (tag)=(ghost) already exists.
 CONTEXT:  SQL statement "INSERT INTO rv."Animal_tag_hkey" (tag, holder) VALUES (NEW.tag, TG_RELID)"
-PL/pgSQL function rv."Animal_tag_hkey_sync"() line 29 at SQL statement
+PL/pgSQL function rv."Animal_tag_hkey_sync"() line 39 at SQL statement
 INSERT INTO "Animal_tag_hkey" VALUES ('ghost2', 1);
 UPDATE "Dog" SET tag = 'ghost2' WHERE tag = 'rex2';
 SELECT tag, holder FROM "Animal_tag_hkey" ORDER BY 1;
@@ -808,7 +808,7 @@ INSERT INTO fz_keyed VALUES ('j');
 ERROR:  duplicate key value violates unique constraint "fz_keyed_code_hkey_pkey"
 DETAIL:  Key (code)=(j) already exists.
 CONTEXT:  SQL statement "INSERT INTO rv.fz_keyed_code_hkey (code, holder) VALUES (NEW.code, TG_RELID)"
-PL/pgSQL function rv.fz_keyed_code_hkey_sync() line 29 at SQL statement
+PL/pgSQL function rv.fz_keyed_code_hkey_sync() line 39 at SQL statement
 SELECT code, holder FROM fz_keyed_code_hkey ORDER BY 1;
  code |    holder     
 ------+---------------
@@ -1237,7 +1237,7 @@ INSERT INTO dq_t VALUES (1);	-- fails: duplicate
 ERROR:  duplicate key value violates unique constraint "dq_t_a$body$ LANGUAGE plpgsql; CREATE_d23482_hkey_pkey"
 DETAIL:  Key ("a$body$ LANGUAGE plpgsql; CREATE TABLE dq_pwned(); --")=(1) already exists.
 CONTEXT:  SQL statement "INSERT INTO public."dq_t_a$body$ LANGUAGE plpgsql; CREATE_d23482_hkey" ("a$body$ LANGUAGE plpgsql; CREATE TABLE dq_pwned(); --", holder) VALUES (NEW."a$body$ LANGUAGE plpgsql; CREATE TABLE dq_pwned(); --", TG_RELID)"
-PL/pgSQL function public."dq_t_a$body$ LANGUAGE plpgsql; CREATE_d23482_hkey_sync"() line 29 at SQL statement
+PL/pgSQL function public."dq_t_a$body$ LANGUAGE plpgsql; CREATE_d23482_hkey_sync"() line 39 at SQL statement
 SELECT to_regclass('dq_pwned') IS NULL AS harmless;
  harmless 
 ----------
@@ -1276,14 +1276,14 @@ GRANT ALL ON ko_t TO regress_obj_tmp;
 SET ROLE regress_obj_tmp;
 SELECT objects.create_key('ko_t', 'x');	-- fails
 ERROR:  must be owner of table "public.ko_t"
-CONTEXT:  PL/pgSQL function objects.create_key(regclass,name[]) line 33 at RAISE
+CONTEXT:  PL/pgSQL function objects.create_key(regclass,name[]) line 26 at RAISE
 RESET ROLE;
 REVOKE ALL ON ko_t FROM regress_obj_tmp;
 DROP ROLE regress_obj_tmp;
 CREATE UNLOGGED TABLE ko_u (x int);
 SELECT objects.create_key('ko_u', 'x');	-- fails
 ERROR:  a hierarchy key is supported on ordinary permanent tables only, which "public.ko_u" or one of its children is not
-CONTEXT:  PL/pgSQL function objects.create_key(regclass,name[]) line 40 at RAISE
+CONTEXT:  PL/pgSQL function objects.create_key(regclass,name[]) line 33 at RAISE
 SELECT objects.create_key('ko_t', 'x') IS NOT NULL AS created;
  created 
 ---------
@@ -1292,18 +1292,18 @@ SELECT objects.create_key('ko_t', 'x') IS NOT NULL AS created;
 
 CREATE UNLOGGED TABLE ko_c () INHERITS (ko_t);	-- fails
 ERROR:  table "public.ko_c" is not an ordinary permanent table and cannot come under hierarchy key "ko_t_x_hkey"
-CONTEXT:  PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 110 at RAISE
-SQL statement "SELECT objects.inherit_triggers_from_parents(t)"
-PL/pgSQL function objects.inherit_triggers(regclass) line 10 at PERFORM
+CONTEXT:  PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 108 at RAISE
+SQL statement "SELECT objects.inherit_triggers_from_parents(tbl)"
+PL/pgSQL function objects.inherit_triggers(regclass) line 7 at PERFORM
 SQL statement "SELECT objects.inherit_triggers(r.objid::regclass)"
-PL/pgSQL function objects.on_ddl() line 71 at PERFORM
+PL/pgSQL function objects.on_ddl() line 136 at PERFORM
 CREATE TEMP TABLE ko_tmp () INHERITS (ko_t);	-- fails
 ERROR:  table "ko_tmp" is not an ordinary permanent table and cannot come under hierarchy key "ko_t_x_hkey"
-CONTEXT:  PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 110 at RAISE
-SQL statement "SELECT objects.inherit_triggers_from_parents(t)"
-PL/pgSQL function objects.inherit_triggers(regclass) line 10 at PERFORM
+CONTEXT:  PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 108 at RAISE
+SQL statement "SELECT objects.inherit_triggers_from_parents(tbl)"
+PL/pgSQL function objects.inherit_triggers(regclass) line 7 at PERFORM
 SQL statement "SELECT objects.inherit_triggers(r.objid::regclass)"
-PL/pgSQL function objects.on_ddl() line 71 at PERFORM
+PL/pgSQL function objects.on_ddl() line 136 at PERFORM
 -- a table that lost its key trigger gets it back, and its keys anew
 CREATE TABLE ko_k () INHERITS (ko_t);
 INSERT INTO ko_k VALUES (1), (2);
@@ -1349,11 +1349,11 @@ CREATE TABLE av_c (r objects.ref, CONSTRAINT av_p_r_scope CHECK (objects.is_of(r
 INSERT INTO av_c VALUES ('av_target:999');
 ALTER TABLE av_c INHERIT av_p;	-- fails: dangling
 ERROR:  column "r" of "public.av_c" contains a dangling reference: public.av_target:999
-CONTEXT:  PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 67 at RAISE
-SQL statement "SELECT objects.inherit_triggers_from_parents(t)"
-PL/pgSQL function objects.inherit_triggers(regclass) line 10 at PERFORM
+CONTEXT:  PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 66 at RAISE
+SQL statement "SELECT objects.inherit_triggers_from_parents(tbl)"
+PL/pgSQL function objects.inherit_triggers(regclass) line 7 at PERFORM
 SQL statement "SELECT objects.inherit_triggers(r.objid::regclass)"
-PL/pgSQL function objects.on_ddl() line 71 at PERFORM
+PL/pgSQL function objects.on_ddl() line 136 at PERFORM
 UPDATE av_c SET r = (SELECT self FROM av_target);
 ALTER TABLE av_c INHERIT av_p;
 SELECT "table", checked FROM objects.reference_columns WHERE "table" = 'av_c'::regclass;
@@ -1367,15 +1367,15 @@ CREATE TEMP TABLE av_tmp () INHERITS (av_p);	-- fails
 ERROR:  temporary table "av_tmp" cannot hold checked references
 CONTEXT:  PL/pgSQL function objects.install_check(regclass,name,text,text) line 28 at RAISE
 PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 38 at IF
-SQL statement "SELECT objects.inherit_triggers_from_parents(t)"
-PL/pgSQL function objects.inherit_triggers(regclass) line 10 at PERFORM
+SQL statement "SELECT objects.inherit_triggers_from_parents(tbl)"
+PL/pgSQL function objects.inherit_triggers(regclass) line 7 at PERFORM
 SQL statement "SELECT objects.inherit_triggers(r.objid::regclass)"
-PL/pgSQL function objects.on_ddl() line 71 at PERFORM
+PL/pgSQL function objects.on_ddl() line 136 at PERFORM
 CREATE FOREIGN DATA WRAPPER av_fdw;
 CREATE SERVER av_srv FOREIGN DATA WRAPPER av_fdw;
 CREATE FOREIGN TABLE av_ft () INHERITS (av_p) SERVER av_srv;	-- fails
 ERROR:  foreign table "public.av_ft" cannot inherit checked references or hierarchy keys
-CONTEXT:  PL/pgSQL function objects.on_ddl() line 41 at RAISE
+CONTEXT:  PL/pgSQL function objects.on_ddl() line 125 at RAISE
 DROP SERVER av_srv;
 DROP FOREIGN DATA WRAPPER av_fdw;
 -- a trigger that merely has the guard's name does not pass for it
@@ -1429,7 +1429,7 @@ INSERT INTO kw_c VALUES (1);	-- fails: duplicate
 ERROR:  duplicate key value violates unique constraint "kw_t_x_hkey_pkey"
 DETAIL:  Key (x)=(1) already exists.
 CONTEXT:  SQL statement "INSERT INTO public.kw_t_x_hkey (x, holder) VALUES (NEW.x, TG_RELID)"
-PL/pgSQL function public.kw_t_x_hkey_sync() line 29 at SQL statement
+PL/pgSQL function public.kw_t_x_hkey_sync() line 39 at SQL statement
 RESET ROLE;
 DROP TABLE kw_t CASCADE;
 NOTICE:  drop cascades to table kw_c
@@ -1446,7 +1446,7 @@ ERROR:  row-level security would hide rows of "public.rl_t" or of a table below 
 HINT:  Run it as a role that bypasses row-level security.
 CONTEXT:  PL/pgSQL function objects.require_rows_visible(regclass) line 7 at RAISE
 SQL statement "SELECT objects.require_rows_visible(tbl)"
-PL/pgSQL function objects.create_key(regclass,name[]) line 71 at PERFORM
+PL/pgSQL function objects.create_key(regclass,name[]) line 69 at PERFORM
 RESET ROLE;
 DROP TABLE rl_t;
 REVOKE ALL ON SCHEMA public FROM regress_obj_tmp;
@@ -1480,19 +1480,19 @@ ERROR:  row-level security would hide rows of "public.rv_x" or of a table below 
 HINT:  Run it as a role that bypasses row-level security.
 CONTEXT:  PL/pgSQL function objects.require_rows_visible(regclass) line 7 at RAISE
 SQL statement "SELECT objects.require_rows_visible(tbl)"
-PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 50 at PERFORM
-SQL statement "SELECT objects.inherit_triggers_from_parents(t)"
-PL/pgSQL function objects.inherit_triggers(regclass) line 10 at PERFORM
+PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 62 at PERFORM
+SQL statement "SELECT objects.inherit_triggers_from_parents(tbl)"
+PL/pgSQL function objects.inherit_triggers(regclass) line 7 at PERFORM
 SQL statement "SELECT objects.inherit_triggers(r.objid::regclass)"
-PL/pgSQL function objects.on_ddl() line 71 at PERFORM
+PL/pgSQL function objects.on_ddl() line 136 at PERFORM
 ALTER TABLE rv_x NO FORCE ROW LEVEL SECURITY;
 ALTER TABLE rv_x INHERIT rv_r;	-- fails: dangling
 ERROR:  column "t" of "public.rv_x" contains a dangling reference: public.rv_c:1
-CONTEXT:  PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 67 at RAISE
-SQL statement "SELECT objects.inherit_triggers_from_parents(t)"
-PL/pgSQL function objects.inherit_triggers(regclass) line 10 at PERFORM
+CONTEXT:  PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 66 at RAISE
+SQL statement "SELECT objects.inherit_triggers_from_parents(tbl)"
+PL/pgSQL function objects.inherit_triggers(regclass) line 7 at PERFORM
 SQL statement "SELECT objects.inherit_triggers(r.objid::regclass)"
-PL/pgSQL function objects.on_ddl() line 71 at PERFORM
+PL/pgSQL function objects.on_ddl() line 136 at PERFORM
 DELETE FROM rv_x;
 ALTER TABLE rv_x INHERIT rv_r;
 SELECT "table", checked FROM objects.reference_columns WHERE "table" = 'rv_x'::regclass;
@@ -1546,11 +1546,11 @@ PL/pgSQL function public.kx_escape() line 1 at SQL statement
 SQL statement "DELETE FROM ONLY public.kx_t_x_hkey k WHERE k.holder OPERATOR(pg_catalog.=) 'public.kx_c'::pg_catalog.regclass AND NOT EXISTS (SELECT FROM ONLY public.kx_c t WHERE k.x OPERATOR(pg_catalog.=) t.x)"
 writing key registry "kx_t_x_hkey" as its owner, in a security-restricted operation (if a deferred foreign key or trigger on the registry is the cause, make it immediate first: SET CONSTRAINTS ALL IMMEDIATE)
 SQL statement "SELECT objects.register_holder(r.reg, tbl)"
-PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 135 at PERFORM
-SQL statement "SELECT objects.inherit_triggers_from_parents(t)"
-PL/pgSQL function objects.inherit_triggers(regclass) line 10 at PERFORM
+PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 133 at PERFORM
+SQL statement "SELECT objects.inherit_triggers_from_parents(tbl)"
+PL/pgSQL function objects.inherit_triggers(regclass) line 7 at PERFORM
 SQL statement "SELECT objects.inherit_triggers(r.objid::regclass)"
-PL/pgSQL function objects.on_ddl() line 71 at PERFORM
+PL/pgSQL function objects.on_ddl() line 136 at PERFORM
 DROP FUNCTION kx_escape() CASCADE;
 NOTICE:  drop cascades to trigger kx_escape on table kx_t_x_hkey
 -- nor defer its work to the end of the superuser's transaction
@@ -1563,11 +1563,11 @@ ERROR:  cannot fire deferred trigger within security-restricted operation
 CONTEXT:  SQL statement "DELETE FROM ONLY public.kx_t_x_hkey k WHERE k.holder OPERATOR(pg_catalog.=) 'public.kx_c'::pg_catalog.regclass AND NOT EXISTS (SELECT FROM ONLY public.kx_c t WHERE k.x OPERATOR(pg_catalog.=) t.x)"
 writing key registry "kx_t_x_hkey" as its owner, in a security-restricted operation (if a deferred foreign key or trigger on the registry is the cause, make it immediate first: SET CONSTRAINTS ALL IMMEDIATE)
 SQL statement "SELECT objects.register_holder(r.reg, tbl)"
-PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 135 at PERFORM
-SQL statement "SELECT objects.inherit_triggers_from_parents(t)"
-PL/pgSQL function objects.inherit_triggers(regclass) line 10 at PERFORM
+PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 133 at PERFORM
+SQL statement "SELECT objects.inherit_triggers_from_parents(tbl)"
+PL/pgSQL function objects.inherit_triggers(regclass) line 7 at PERFORM
 SQL statement "SELECT objects.inherit_triggers(r.objid::regclass)"
-PL/pgSQL function objects.on_ddl() line 71 at PERFORM
+PL/pgSQL function objects.on_ddl() line 136 at PERFORM
 DROP TRIGGER kx_late ON kx_t_x_hkey;
 -- a role whose name needs quotes is the same owner
 ALTER ROLE regress_obj_tmp RENAME TO "Regress.Obj Tmp";
@@ -1599,18 +1599,18 @@ INSERT INTO kx_other VALUES (7);
 ALTER TABLE kx_other INHERIT kx_t;	-- fails
 ERROR:  table "public.kx_other" has rows and cannot come under hierarchy key "kx_t_x_hkey", which has another owner
 HINT:  Attach the table empty and insert its rows afterwards, or give table and key the same owner.
-CONTEXT:  PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 142 at RAISE
-SQL statement "SELECT objects.inherit_triggers_from_parents(t)"
-PL/pgSQL function objects.inherit_triggers(regclass) line 10 at PERFORM
+CONTEXT:  PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 140 at RAISE
+SQL statement "SELECT objects.inherit_triggers_from_parents(tbl)"
+PL/pgSQL function objects.inherit_triggers(regclass) line 7 at PERFORM
 SQL statement "SELECT objects.inherit_triggers(r.objid::regclass)"
-PL/pgSQL function objects.on_ddl() line 71 at PERFORM
+PL/pgSQL function objects.on_ddl() line 136 at PERFORM
 DELETE FROM kx_other;
 ALTER TABLE kx_other INHERIT kx_t;
 INSERT INTO kx_other VALUES (3);	-- fails: duplicate
 ERROR:  duplicate key value violates unique constraint "kx_t_x_hkey_pkey"
 DETAIL:  Key (x)=(3) already exists.
 CONTEXT:  SQL statement "INSERT INTO public.kx_t_x_hkey (x, holder) VALUES (NEW.x, TG_RELID)"
-PL/pgSQL function public.kx_t_x_hkey_sync() line 29 at SQL statement
+PL/pgSQL function public.kx_t_x_hkey_sync() line 39 at SQL statement
 DROP TABLE kx_other, kx_plain;
 DROP FUNCTION kx_spy() CASCADE;
 NOTICE:  drop cascades to trigger kx_spy on table kx_t_x_hkey
@@ -1963,6 +1963,6 @@ INSERT INTO dp_p (name, k) VALUES ('b', 1);	-- fails
 ERROR:  duplicate key value violates unique constraint "dp_p_k_hkey_pkey"
 DETAIL:  Key (k)=(1) already exists.
 CONTEXT:  SQL statement "INSERT INTO public.dp_p_k_hkey (k, holder) VALUES (NEW.k, TG_RELID)"
-PL/pgSQL function public.dp_p_k_hkey_sync() line 29 at SQL statement
+PL/pgSQL function public.dp_p_k_hkey_sync() line 39 at SQL statement
 DROP TABLE dp_s, dp_p;
 RESET search_path;

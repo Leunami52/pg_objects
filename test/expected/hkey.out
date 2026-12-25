@@ -20,11 +20,11 @@ SELECT create_key('account', 'email');
 ERROR:  duplicate key value violates unique constraint "account_email_hkey_pkey"
 DETAIL:  Key (email)=(a@x) already exists.
 CONTEXT:  SQL statement "INSERT INTO public.account_email_hkey (email, holder) SELECT email, tableoid FROM public.account WHERE ROW(email) IS NOT NULL"
-PL/pgSQL function objects.create_key(regclass,name[]) line 76 at EXECUTE
+PL/pgSQL function objects.create_key(regclass,name[]) line 74 at EXECUTE
 DELETE FROM admin_account WHERE label = 'dup';
 SELECT create_key('account', 'nosuch');
 ERROR:  not all of the columns {nosuch} exist in "public.account"
-CONTEXT:  PL/pgSQL function objects.create_key(regclass,name[]) line 60 at RAISE
+CONTEXT:  PL/pgSQL function objects.create_key(regclass,name[]) line 50 at RAISE
 SELECT create_key('account', 'email');
      create_key     
 --------------------
@@ -49,18 +49,18 @@ INSERT INTO admin_account VALUES ('a@x', 2, 'dup', 1);
 ERROR:  duplicate key value violates unique constraint "account_email_hkey_pkey"
 DETAIL:  Key (email)=(a@x) already exists.
 CONTEXT:  SQL statement "INSERT INTO public.account_email_hkey (email, holder) VALUES (NEW.email, TG_RELID)"
-PL/pgSQL function public.account_email_hkey_sync() line 29 at SQL statement
+PL/pgSQL function public.account_email_hkey_sync() line 39 at SQL statement
 INSERT INTO account VALUES ('b@x', 2, 'dup');
 ERROR:  duplicate key value violates unique constraint "account_email_hkey_pkey"
 DETAIL:  Key (email)=(b@x) already exists.
 CONTEXT:  SQL statement "INSERT INTO public.account_email_hkey (email, holder) VALUES (NEW.email, TG_RELID)"
-PL/pgSQL function public.account_email_hkey_sync() line 29 at SQL statement
+PL/pgSQL function public.account_email_hkey_sync() line 39 at SQL statement
 INSERT INTO account VALUES (NULL, 2, 'anon2');
 UPDATE account SET email = 'b@x' WHERE email = 'a@x';
 ERROR:  duplicate key value violates unique constraint "account_email_hkey_pkey"
 DETAIL:  Key (email)=(b@x) already exists.
 CONTEXT:  SQL statement "UPDATE public.account_email_hkey k SET email = NEW.email WHERE k.email OPERATOR(pg_catalog.=) OLD.email AND k.holder = TG_RELID"
-PL/pgSQL function public.account_email_hkey_sync() line 37 at SQL statement
+PL/pgSQL function public.account_email_hkey_sync() line 47 at SQL statement
 UPDATE account SET email = 'c@x' WHERE label = 'anon';
 UPDATE account SET email = NULL WHERE label = 'anon2';
 UPDATE account SET email = NULL WHERE email = 'c@x';
@@ -77,7 +77,7 @@ INSERT INTO super_admin VALUES ('a@x', 3, 'dup', 1);
 ERROR:  duplicate key value violates unique constraint "account_email_hkey_pkey"
 DETAIL:  Key (email)=(a@x) already exists.
 CONTEXT:  SQL statement "INSERT INTO public.account_email_hkey (email, holder) VALUES (NEW.email, TG_RELID)"
-PL/pgSQL function public.account_email_hkey_sync() line 29 at SQL statement
+PL/pgSQL function public.account_email_hkey_sync() line 39 at SQL statement
 INSERT INTO super_admin VALUES ('s@x', 3, 's', 1);
 -- a real foreign key into the hierarchy
 CREATE TABLE session (email text REFERENCES account_email_hkey ON UPDATE CASCADE ON DELETE CASCADE, token text);
@@ -125,7 +125,7 @@ INSERT INTO super_admin VALUES ('z@x', 1, 'b again', 1);
 ERROR:  duplicate key value violates unique constraint "account_region_label_hkey_pkey"
 DETAIL:  Key (region, label)=(1, b again) already exists.
 CONTEXT:  SQL statement "INSERT INTO public.account_region_label_hkey (region, label, holder) VALUES (NEW.region, NEW.label, TG_RELID)"
-PL/pgSQL function public.account_region_label_hkey_sync() line 29 at SQL statement
+PL/pgSQL function public.account_region_label_hkey_sync() line 39 at SQL statement
 INSERT INTO super_admin VALUES ('z@x', 2, 'b again', 1);
 SELECT * FROM account_region_label_hkey ORDER BY 1, 2;
  region |  label  |    holder     
@@ -156,11 +156,11 @@ DETAIL:  Key (email)=(g@x) already exists.
 CONTEXT:  SQL statement "INSERT INTO public.account_email_hkey (email, holder) SELECT t.email, t.tableoid FROM ONLY public.clash_account t WHERE ROW(t.email) IS NOT NULL AND NOT EXISTS (SELECT FROM ONLY public.account_email_hkey k WHERE k.holder OPERATOR(pg_catalog.=) 'public.clash_account'::pg_catalog.regclass AND k.email OPERATOR(pg_catalog.=) t.email)"
 writing key registry "account_email_hkey" as its owner
 SQL statement "SELECT objects.register_holder(r.reg, tbl)"
-PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 135 at PERFORM
-SQL statement "SELECT objects.inherit_triggers_from_parents(t)"
-PL/pgSQL function objects.inherit_triggers(regclass) line 10 at PERFORM
+PL/pgSQL function objects.inherit_triggers_from_parents(regclass,boolean) line 133 at PERFORM
+SQL statement "SELECT objects.inherit_triggers_from_parents(tbl)"
+PL/pgSQL function objects.inherit_triggers(regclass) line 7 at PERFORM
 SQL statement "SELECT objects.inherit_triggers(r.objid::regclass)"
-PL/pgSQL function objects.on_ddl() line 71 at PERFORM
+PL/pgSQL function objects.on_ddl() line 136 at PERFORM
 SELECT count(*) FROM pg_inherits WHERE inhrelid = 'clash_account'::regclass;
  count 
 -------

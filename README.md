@@ -12,11 +12,11 @@ schema trustworthy stop at the edge of each table:
 * SQL:1999's other half of the object model — `REF` types and following a
   reference with `->` instead of a join — was never implemented at all.
 
-`pg_objects` is an extension for stock PostgreSQL 16, 17 and 18 that fills those three
+`pg_objects` is an extension for stock PostgreSQL 16 to 19 that fills those three
 gaps. It needs no patched server and keeps no catalog tables of its own:
 everything it creates is an ordinary constraint, index, trigger, default or
 function, so `pg_dump`, `pg_restore`, replication and existing tools keep
-working.
+working (with a few conditions; see Limitations).
 
 | Gap in PostgreSQL | What pg_objects adds |
 |---|---|
@@ -92,8 +92,8 @@ concurrent sessions cannot produce a dangling reference. As with foreign
 keys, referencing a class you do not own takes the `REFERENCES` privilege,
 and changes made by `BEFORE` triggers are checked too.
 
-**Navigation.** Because a `ref` names the table, dereferencing is one index
-probe into exactly one table, however many tables the hierarchy has — whereas
+**Navigation.** Because a `ref` names the table, dereferencing reads one
+table through one index, however many tables the hierarchy has — whereas
 a join against the hierarchy root must visit every child's index. Each class
 gets a cast, so `(r::person).name` works and returns `NULL` for a null or
 dangling reference. As when querying an inheritance parent, the right to
@@ -172,83 +172,83 @@ These are single-machine, single-client, warm-cache numbers.
 
 ## Verification
 
-All figures are for PostgreSQL 18.7 built with assertions, unless a line
-says otherwise. The suites, dump and restore and a short fuzz campaign ran
-on the released code; the long runs (cache-discard, the large fuzz campaign,
-soak) ran on the code just before the last review round's four small
-changes, which the suites cover.
+The figures are for version 1.1.0 and PostgreSQL 16.16, 17.12, 18.7 and 19.0,
+all built with assertions. What is marked † ran on the release but for one
+line: a check, added last, that makes `replan_dereferences()` refuse to run
+on a standby.
 
-* **Regression and concurrency suites.** `make installcheck` runs seven
-  regression suites (identity, dereferencing, references, hierarchy keys,
-  scan-cache lifetime, planner rewrite, and the cases found in review and
-  fuzzing) and six isolation suites with 41 interleavings of concurrent
-  sessions. All pass. The planner suite runs 25 query shapes with the
-  rewrite forced off and forced on and requires identical results.
-* **Cache-discard run.** `test/discard.sh` runs the seven regression suites
-  with `debug_discard_caches=1` (every catalog cache entry thrown away at
-  every opportunity), which exposes pointers kept across an invalidation.
-  All seven pass (65 minutes, suites in parallel). To make that feasible the
-  planner suite uses 120 rows instead of 3000 and the scan-cache suite 50
-  repetitions; the isolation suites are not run in this mode.
-* **Dump and restore.** `test/dump_restore.sh plain|custom` round-trips a
-  database using every feature and checks that the copy is identical and
-  still enforces everything. Both pass.
+| | 16 | 17 | 18 | 19 |
+|---|---|---|---|---|
+| Regression (9) and isolation (7) suites | pass | pass | pass | pass |
+| Dump and restore, logical replication, hot standby | pass | pass | pass | pass |
+| Upgrade from 1.0 | pass | pass | pass | pass |
+| `pg_upgrade` to 18 and to 19 | pass | pass | pass | – |
+| Schema fuzzing, rounds passed | 599 of 600 | 598 of 600 | 400 of 400 | 400 of 400 |
+| the same † | 399 of 400 | 398 of 400 | 2400 of 2400 | 800 of 800 |
+| Key fuzzing, rounds passed | 800 of 800 † | 800 of 800 † | 1200 of 1200 | 2400 of 2400 † |
+| Suites with caches discarded † | – | – | pass (72 min) | pass (67 min) |
+| Soak † | – | – | – | pass |
+
+* **Regression and concurrency suites.** `make installcheck` runs nine
+  regression suites and seven isolation suites with 44 interleavings of
+  concurrent sessions. The planner suite runs its queries with the rewrite
+  forced off and forced on and requires identical results.
+* **Cache-discard run.** `test/discard.sh` runs the regression suites with
+  `debug_discard_caches=1` (every catalog cache entry thrown away at every
+  opportunity), which exposes pointers kept across an invalidation. The
+  isolation suites are not run in this mode.
+* **Dump, replication, upgrade.** `test/dump_restore.sh plain|custom`
+  round-trips a database using every feature and checks that the copy is
+  identical and still enforces everything. `test/logical.sh` replicates
+  inserts, updates and deletes of class tables between two servers.
+  `test/standby.sh` reads through references on a hot standby with the
+  rewrite off and on, checks that functions that write are refused there, and
+  promotes it. `test/upgrade.sh` upgrades a database from version 1.0, with
+  damaged key registries among others, and requires the result to be
+  identical to a new installation. `test/pg_upgrade.sh OLD_BINDIR NEW_BINDIR`
+  moves a database to a newer major version.
 * **Fuzzing.** `test/fuzz/fuzz.py` drives four concurrent sessions with
   random data changes, schema changes, ownership and privilege changes and
   hand-made damage to the extension's own triggers and constraints, then
   checks six invariants (identity, scopes, no dangling checked reference,
   key registries equal to the hierarchies, triggers complete), dumps,
   restores and checks again. Any internal error raised under extension code
-  fails the round. The last full campaign ran 1200 schema rounds in eight
-  parallel streams and 20 input rounds, without a crash: 1199 schema rounds
-  passed and one found a real defect. A session that had rolled back a
-  `DROP TABLE` of one subclass could go on believing that its sibling
-  subclasses were outside the hierarchy, so that a `TRUNCATE` or a delete in
-  that session left references to their objects dangling. The cause was a
-  cache of inheritance trees that was discarded too selectively; it is now
-  discarded on every change PostgreSQL announces, and the case has a
-  regression test. After the fix the failing round passed 40 times out of
-  40 and a fresh campaign of the same size ran: 1199 schema rounds passed
-  and one was inconclusive because PostgreSQL cannot restore one generated
-  schema shape (conflicting inherited defaults); no crash.
-  On the released code a short campaign of 400 schema rounds in eight
-  streams passed without exception.
-  Earlier campaigns (several thousand rounds) found one memory-safety defect, one
-  server crash and more than a dozen integrity defects, most of them needing
-  concurrent schema changes or a transaction with an old snapshot; all are
-  fixed and have regression cases. The crash was in code written the same
-  day and was found only by the parallel campaign.
-* **Soak.** 30-minute runs with four long-lived sessions, done three times.
-  With a steady schema, session memory rose by 1 MB in the first half and
-  stayed there (5.5 to 6.5 MB in the last run). With constant schema churn,
-  memory outside PostgreSQL's compiled functions and plans went from about
-  4 MB to between 5.8 and 8.8 MB, in steps as PostgreSQL's catalog cache
-  doubled; total memory reached 114 to 130 MB, because PostgreSQL keeps every
-  compiled version of a trigger function for the life of a session. That
-  growth is PostgreSQL's, not the extension's, but it is real: sessions that
-  see thousands of key creations should reconnect now and then.
-* **Review.** Fifteen review rounds by a second model, two of them reading
-  the whole code to predict defects before fuzzing. Findings were fixed or
-  are listed under Limitations. The last round examined the cache fix above
-  and judged it complete; the four small changes it asked for (a clearer
-  error context, a refusal of key registries whose primary key was made
-  deferrable, one more cache invalidation, `ONLY` in one statement) are
-  covered by the suites and the short campaign but have had no review of
-  their own. The reviewer reads the code; it does not compile or run it.
-* **PostgreSQL 16 and 17** (16.16 and 17.12, built with assertions). All
-  suites and both dump-and-restore variants pass. Fuzzing: 10 input rounds
-  and 510 schema rounds on each, the last 60 on the released code, with no
-  failure attributable to the extension. Two rounds reported internal
-  errors of PostgreSQL's own: `GRANT` racing a `DROP TABLE` on 17, and
-  `GRANT` racing an `ALTER TABLE` on 16 ("tuple concurrently updated",
-  reproduced on PostgreSQL 16 without the extension).
-  No cache-discard run and no soak on these versions.
-* **Not covered.** No fuzzing of logical replication or of foreign tables (the fix that refuses them has no
-  regression case: no writable foreign-data wrapper was installed). The
-  benchmarks were run on PostgreSQL 18 only.
-* Logical replication of class tables (insert, update, delete; binary mode)
-  was checked by hand. Updates and deletes need
-  `ALTER TABLE t REPLICA IDENTITY USING INDEX t_self_key`.
+  fails the round. The six rounds that did not pass on 16 and 17
+  prove nothing either way: PostgreSQL could not restore a dump of the tables they had
+  generated (conflicting inherited defaults; before 18, a column that is
+  nullable only in the child table), which happens without the extension
+  too. 20 rounds of malformed input passed on each version.
+  In developing 1.1.0 the fuzzer found that dangling references could be
+  accepted (see the changelog), an error in a schema change under
+  concurrency, and one in planning while a class was being dropped; all are
+  fixed and the figures above are from after that.
+  `test/fuzz/keys.py` compares key registries with their tables after every
+  statement while random user triggers change the same rows again: about
+  112,000 comparisons without a difference.
+* **Joined against not joined.** 32,000 random queries on 19 † gave the same
+  results with the planner rewrite off, on and left to choose, under four
+  planner configurations; 27 ran into the time limit. An earlier build did
+  the same 32,000 with other seeds, and 3,000 with PostgreSQL 19's
+  `test_plan_advice` module. The generator is not part of this repository.
+* **Soak.** 30-minute runs on 19 with four long-lived sessions. With a steady
+  schema, session memory rose from 6.8 to 7.8 MB in the first half and stayed
+  there. With constant schema churn, memory outside PostgreSQL's compiled
+  functions and plans went from about 4 MB to between 5.2 and 7.2 MB, in
+  steps as PostgreSQL's catalog cache doubled; total memory reached 80 to
+  90 MB, because PostgreSQL keeps every compiled version of a trigger
+  function for the life of a session. That growth is PostgreSQL's, not the
+  extension's, but it is real: sessions that see thousands of key creations
+  should reconnect now and then.
+* **Review.** The reviewers are AI models; they read the code. For 1.1.0 six
+  went through all of it, each for one subject (PostgreSQL 19,
+  concurrency, memory, planner, security, semantics); the fixes went through
+  four more rounds. Findings were fixed or are listed under Limitations. The
+  last round's two were fixed and tested but not reviewed again.
+* **Not covered.** No fuzzing of logical replication or of foreign tables (the
+  fix that refuses them has no regression case: no writable foreign-data
+  wrapper was installed). No cache-discard run and no soak on 16 and 17. The
+  benchmarks above are of 1.0.0 on PostgreSQL 18; a shorter run on the same
+  machine showed no difference between 1.0.0 and 1.1.0.
 
 ## Limitations
 
@@ -261,9 +261,7 @@ These are known and deliberate.
   foreign tables cannot inherit from a class, partitioned tables cannot hold
   reference columns, and temporary tables cannot hold checked references.
 * A class table cannot be taken out of its hierarchy with
-  `ALTER TABLE ... NO INHERIT`. The combined form `NO INHERIT a, INHERIT b`
-  is caught only in sessions that have the library loaded, one more reason
-  to preload it (see below).
+  `ALTER TABLE ... NO INHERIT`.
 * A subclass whose objects are still referenced cannot be dropped, unless
   the reference's `ON DELETE` action says what to do or the referencing
   table is dropped with it. Dropping the class a reference is scoped to
@@ -273,6 +271,20 @@ These are known and deliberate.
   constraint its owner has dropped by hand.
 * Dereferencing into a table with row-level security raises an error rather
   than bypass a policy.
+* The constraints that carry identities and scopes cannot be made
+  `NOT ENFORCED` (possible since PostgreSQL 19), nor the identity column
+  nullable, and a table cannot inherit from two classes whose identity
+  columns have different names.
+* While a column is part of a hierarchy key it cannot be dropped, change its
+  type or, if generated, its expression: these rewrite values without firing
+  a trigger. Drop the key first. (Dropping the column a generated key column
+  is computed from, or the key column's type, with `CASCADE` is not caught;
+  writes to the table fail afterwards.) The expression of a generated column
+  that is a checked reference cannot be changed either. Virtual generated columns cannot be part of
+  a key; keyed tables and key registries cannot be made unlogged.
+* A hierarchy that has been a class before and lost its identity column
+  cannot be made a class again while a reference column is still scoped to
+  it: identities would start anew, and old references would name new objects.
 
 **Behaviour to know about**
 
@@ -282,7 +294,7 @@ These are known and deliberate.
   does not carry them: run `SELECT objects.install_event_trigger()` in the
   restored database. After any restore, the first `CREATE` or `ALTER TABLE`
   re-links each class's cast to its table; before that, dropping a class
-  needs `CASCADE`.
+  needs `CASCADE`. `SELECT objects.rebind_casts()` does the same at once.
 * Enforcement of a reference into someone else's class lasts as long as the
   `REFERENCES` privilege does (a built-in foreign key would keep enforcing).
   While the referencing table's owner lacks it - after a `REVOKE`, a change
@@ -327,9 +339,7 @@ These are known and deliberate.
   `REPEATABLE READ` and `SERIALIZABLE` transactions, and a data change there
   fails with a serialization error (retry the transaction) if, after the
   transaction's snapshot, the key was created or re-created, or the table
-  was created in or joined the keyed hierarchy. The same error is raised
-  there for a row whose key is missing from the registry because it was
-  written while the key's trigger was disabled.
+  was created in or joined the keyed hierarchy.
 * `unreference()` works on the table where the reference was declared. On
   a table that inherits the column from a table where it is checked it is
   refused, and tables that inherit the column along a second line stay
@@ -340,7 +350,9 @@ These are known and deliberate.
   foreign keys. If the trigger that carries them out
   (`objects_ref_guard_act`) is disabled on a class table, or would not fire
   under the session's `session_replication_role`, deleting a referenced
-  object from it is refused.
+  object from it is refused. Enable or disable the extension's triggers of a
+  table together; with only some of them set to `ENABLE ALWAYS`, changing
+  `session_replication_role` before a deferred check has run can defeat it.
 * Schema changes that involve classes, references or hierarchy keys
   (including `CREATE`/`ALTER`/`DROP TABLE` on such tables, and
   `ALTER SCHEMA` in a database that uses the extension) are refused in
@@ -373,9 +385,27 @@ These are known and deliberate.
   comment, so a look-alike table (with a failing or blocking `DELETE`
   trigger) can make a superuser's `DROP` of a keyed table fail; its trigger
   runs with its own owner's rights only.
-* Hierarchy keys are found by name. Renaming a key column, the root table
-  of a keyed hierarchy, or the schema it lives in, is not followed: drop the
-  key first and create it again afterwards. Renaming a class or its schema is followed by its cast.
+* Renaming a key column, a key registry or the schema a registry lives in is
+  not followed by the key's trigger function, and writes to the hierarchy
+  then fail: drop the key first and create it again afterwards. Renaming or
+  moving the tables of a keyed hierarchy is harmless; the registry keeps its
+  name. Renaming a class or its schema is followed by its cast.
+* An `AFTER` trigger of your own that changes the key of the row that fired
+  it, or deletes that row, must fire after the key's trigger if the statement
+  also changed the key: give it a name that sorts after `objects_hkey_...`,
+  or use a `BEFORE` trigger. Otherwise the statement is refused, and so is
+  one whose `RETURNING` list calls a function that does such a thing. The
+  same goes for an `AFTER TRUNCATE` trigger that fills the table again
+  (`objects_hkeyt_...`), and one that fills another table truncated by the
+  same command is refused whatever its name.
+* A row whose key is missing from the registry, because it was written while
+  the key's trigger was disabled or under
+  `session_replication_role = replica`, cannot have its key changed or be
+  deleted until `objects.register_holder(registry, tbl)` has been run. (1.0
+  let this pass, which is how a registry could go wrong for good.)
+* `ON DELETE CASCADE` and `SET NULL` verify that no reference remains. If a
+  `BEFORE` trigger on the referencing table prevents the action, the delete
+  fails, where a foreign key would leave a dangling row behind.
 * The owner of a class can disable the guard triggers or drop the identity
   constraint by hand, as a superuser can disable foreign-key triggers.
 * What the extension creates is meant to be left as it is. It copes with
@@ -400,9 +430,13 @@ These are known and deliberate.
   * the unique index on a class's identity column, if dropped, makes
     dereferences into that table fail (or, planned as a join, return a row
     for every duplicate identity);
-  * a class's cast function keeps its owner when the table is given to
-    another role, and then follows renames only when a superuser or the
-    old owner next runs `CREATE TABLE` or `ALTER TABLE`;
+  * the function behind a class's cast goes to the new owner when the table
+    is given to another role; if somebody has changed the function, the
+    change of owner is refused until it is dropped;
+  * schema changes made while the event triggers are disabled, or under
+    `session_replication_role = replica`, are not followed. Afterwards run
+    `objects.adopt(tbl)` on new subclasses and `objects.inherit_triggers(tbl)`
+    on every new child of a table with references or keys, parents first;
   * a table that declared a scope of its own for a column it also inherits
     keeps its checks when the parent's scope is dropped by hand (or goes
     with `DROP TABLE ... CASCADE` of the class it named); they then apply to
@@ -421,12 +455,12 @@ These are known and deliberate.
   date); a role granted
   `TRIGGER` on a keyed table can attach a look-alike key of its own there,
   which new children then inherit; a table below two hierarchies
-  whose keys carry the same name is refused. A table that comes
+  whose keys carry the same name is refused. When a table comes
   under a checked reference (a new child of the referencing table, or one
-  joining it) and brings rows with references along locks the referenced
-  class against all writes until its transaction ends, which takes the
-  `REFERENCES` privilege there; the rows are checked then, which takes `SELECT` on the tables they
-  point into, as `reference()` does. Where row-level security would hide a
+  joining it), the referenced class is locked against all writes until the
+  transaction ends, as when a foreign key is added; this takes the
+  `REFERENCES` privilege there. Rows it brings along are checked then, which
+  takes `SELECT` on the tables they point into, as `reference()` does. Where row-level security would hide a
   table's rows from the role running `reference()`, `create_key()` or such an
   `ALTER TABLE`, the operation is refused. Where the extension writes a key registry itself
   (dropping a table of a keyed hierarchy, a table joining one), it does so
@@ -438,8 +472,7 @@ These are known and deliberate.
   avoided. A key that was changed while its table had lost the key trigger
   is, when the trigger is restored, removed and entered anew: foreign keys
   on the registry see a delete (`ON DELETE`), not an update. Key registries are recognised by
-  their comment: do not dump with `--no-comments`. Changing the type of a key column or
-  dropping it is not supported: drop the key first.
+  their comment: do not dump with `--no-comments`.
 * A deferred guard is stricter than a deferred foreign key: deleting a
   referenced object and inserting one with the same identity again in the
   same transaction still fails at commit.
@@ -457,9 +490,60 @@ These are known and deliberate.
   use of any `pg_objects` function in a session; set
   `session_preload_libraries = 'pg_objects'` to have it from the first query.
   The rewrite is skipped for `FOR UPDATE`, set operations, grouping sets,
-  volatile reference expressions, and classes the user may not read at table
-  level, which fall back to the probe. A query that dereferences is planned
-  twice.
+  cursors declared in SQL or PL/pgSQL (one that a client opens through the
+  protocol may be planned as a join, and is then not usable with
+  `WHERE CURRENT OF`), and classes the user may not read at table level, which fall back
+  to the probe; also for reference expressions that are volatile or could
+  fail (a cast from `text`, say), and for queries over a sorted subquery, a
+  function or a `VALUES` list, whose order a join might not keep, unless the
+  query sorts its own result. A query that dereferences is planned twice.
+  With `pg_plan_advice` (PostgreSQL 19), advice is given for whichever of the
+  two plans is being made; feedback about advice that did not match can stem
+  from the plan that was not chosen.
+* PostgreSQL 19's `pg_plan_advice` sees a joined class as a table of that
+  name, and its advice works for it. With `deref_join = auto` a query is
+  planned with and without the joins, so that
+  `pg_plan_advice.feedback_warnings` can report advice as not matched that
+  the chosen plan does follow; with `on` it does not.
+* A cached query (a prepared statement, or one in a PL/pgSQL function) that
+  dereferences a class is analyzed again after `ALTER TABLE` on that class.
+  The event trigger sees to that; with event triggers disabled, such a query
+  can go on reading the column that used to have the name.
+* A class that a cursor dereferences is locked from the first `FETCH` that
+  needs it, not from `DECLARE CURSOR` on, as a joined table would be.
+* The join form locks all tables of the hierarchy (`ACCESS SHARE`), as any
+  query on the class does, and reads them in one snapshot. A dereference in
+  a `VOLATILE` function sees what its statement sees.
+* An object dereferenced as a superclass shows the superclass's expression
+  for a *virtual* generated column, as a query on the superclass does; `->>`
+  and `to_json` show that of the object's own class.
+
+**Replication, restore, maintenance**
+
+* Logical replication: publish the tables of a hierarchy individually and
+  give each a primary key on, or `REPLICA IDENTITY USING INDEX` of, its
+  identity column's unique index (`<table>_self_key`) if rows are updated or
+  deleted. References travel by table name, so the subscriber needs tables of
+  the same names; do not use the `binary` option, which sends the publisher's
+  table OIDs, in references and in key registries. The apply worker fires no
+  ordinary triggers: checks and guards do not run on the subscriber, and a key
+  registry there stays empty. That is right for a subscriber that is only
+  read; before writing to it, or after a switch-over, run
+  `objects.register_holder(registry, tbl)` for each keyed table.
+* On a hot standby everything can be read, by either form of dereference. The
+  functions that change something are refused there.
+* `pg_dump --data-only` output restores into an existing schema only with
+  `--disable-triggers`, as with circular foreign keys; the key registries are
+  dumped with their contents.
+* `TRUNCATE ... RESTART IDENTITY` on a class, and `setval()` on its sequence,
+  make it issue numbers a second time. Checked references are safe, since
+  their targets cannot be truncated away; an unchecked reference left over
+  from before would come to name a new object.
+* `REPACK`, `VACUUM FULL` and `CLUSTER` keep identities and references.
+  `REPACK (CONCURRENTLY)` of PostgreSQL 19 needs a primary key or
+  `REPLICA IDENTITY USING INDEX <table>_self_key`, and like every use of that
+  command is not MVCC-safe: a transaction with an older snapshot can find the
+  table empty, and references into it dangling, until it ends.
 
 **Costs**
 
@@ -471,9 +555,9 @@ These are known and deliberate.
 
 ## Building and running
 
-Requires PostgreSQL 16, 17 or 18 with development headers (`pg_config` on
-the `PATH`). Development and nearly all testing happened on 18; see
-Verification for what was run on 16 and 17. On 16 and 17 the planner leaves
+Requires PostgreSQL 16, 17, 18 or 19 with development headers (`pg_config` on
+the `PATH`). Most testing happened on 18 and 19; see Verification for what
+was run on which. On 16 and 17 the planner leaves
 dereferences in grouped queries (`GROUP BY`) as row-by-row probes instead of
 considering a join.
 
@@ -481,8 +565,15 @@ considering a join.
 make && make install         # PG_CONFIG=/path/to/pg_config picks the server
 make installcheck            # needs a running server
 test/dump_restore.sh
+test/upgrade.sh              # writes to the server's extension directory
+test/logical.sh              # starts two servers of its own
+test/standby.sh              # likewise
 psql -f demo.sql
 ```
+
+To upgrade from 1.0, install the new version, then in a **new session** as a
+superuser, in each database: `ALTER EXTENSION pg_objects UPDATE;` and read
+the warnings, if any. See the changelog for what to check afterwards.
 
 The other tools use `pg_config`, `psql` and `pgbench` from the `PATH` and
 the server named by the usual `PG*` environment variables, connecting as a
@@ -492,9 +583,12 @@ superuser:
 * `test/discard.sh` runs the regression suites with cache discarding forced
   on (about an hour; needs a server built with assertions).
 * `python3 test/fuzz/fuzz.py ddl --seeds 1-20` runs the fuzzer; set
-  `FUZZ_SERVER_LOG` to the server's log file. Use a throwaway server: the
+  `FUZZ_SERVER_LOG` to the server's log file, and on PostgreSQL 19
+  `FUZZ_PG_DUMP` to a `pg_dump` built without assertions. Use a throwaway server: the
   fuzzer creates and drops databases and a role, and changes
   `backtrace_functions`.
+* `python3 test/fuzz/keys.py --seeds 1-8` runs random user triggers against
+  hierarchy keys and compares registry and tables after every statement.
 * `python3 bench/bench.py [--quick]` reproduces the measurements; use a
   server built without assertions.
 
@@ -504,14 +598,15 @@ toolchain of the development workspace and are of no use outside it.)
 ## Layout
 
 ```
-pg_objects--1.0.sql   SQL API: type, operators, class/reference/key management
+pg_objects--1.1.sql   SQL API: type, operators, class/reference/key management
+pg_objects--1.0--1.1.sql   upgrade from version 1.0
 src/ref.c             the ref type
 src/classinfo.c       cached class and inheritance information
 src/deref.c           dereferencing and the scan cache
 src/ri.c              checked-reference triggers
 src/rewrite.c         planner hook: dereference -> join
-src/util.c            dependency and default helpers
-test/                 regression, isolation and dump/restore tests
+src/util.c            helpers for the SQL functions and event triggers
+test/                 regression, isolation, dump/restore, upgrade, replication and standby tests
 demo.sql              the tour above
 bench/                benchmark driver and results
 CHANGELOG.md          what each release contains

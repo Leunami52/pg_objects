@@ -1,0 +1,748 @@
+-- One test for each defect found when the fixes of version 1.1 were reviewed.
+\set SHOW_CONTEXT never
+SET client_min_messages = warning;
+CREATE EXTENSION IF NOT EXISTS pg_objects;
+CREATE SCHEMA r2;
+SET search_path = r2, objects;
+SELECT current_setting('server_version_num')::int >= 180000 AS v18 \gset
+\if :v18
+\set kind VIRTUAL
+\else
+\set kind STORED
+\endif
+-- What a command is refused with; it leaves no trace either way.
+CREATE FUNCTION outcome(command text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+	EXECUTE command;
+	RAISE EXCEPTION USING MESSAGE = 'accepted';
+EXCEPTION WHEN OTHERS THEN
+	RETURN SQLERRM;
+END $$;
+------------------------------------------------------------------------
+-- Hierarchy keys: every event takes out exactly one key, or fails
+------------------------------------------------------------------------
+CREATE TABLE g (id int, k text, st text);
+CREATE TABLE gc () INHERITS (g);
+SELECT create_key('g', 'k');
+ create_key 
+------------
+ g_k_hkey
+(1 row)
+
+CREATE FUNCTION in_step() RETURNS boolean LANGUAGE sql AS $$
+	SELECT NOT EXISTS (
+		(SELECT k, tableoid::regclass FROM g WHERE k IS NOT NULL EXCEPT ALL SELECT k, holder FROM g_k_hkey)
+		UNION ALL
+		(SELECT k, holder FROM g_k_hkey EXCEPT ALL SELECT k, tableoid::regclass FROM g)) $$;
+CREATE FUNCTION act() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	EXECUTE TG_ARGV[0] USING CASE WHEN TG_OP = 'DELETE' THEN OLD.id ELSE NEW.id END;
+	RETURN NULL;
+END $$;
+-- a deleted row's key is taken over by a new row, which is deleted again
+-- before either of the two events is handled
+INSERT INTO g VALUES (2, 'B');
+CREATE TRIGGER a_first AFTER DELETE ON g FOR EACH ROW WHEN (pg_trigger_depth() = 0)
+	EXECUTE FUNCTION act('DELETE FROM g WHERE id > 3 AND $1 > 0');
+WITH d AS (DELETE FROM g WHERE id = 2 RETURNING k) INSERT INTO g SELECT 9, k FROM d;	-- fails
+ERROR:  the key of the row is not in "g_k_hkey"
+DETAIL:  Another trigger or a function in RETURNING has changed or deleted the row again before its key was entered, or the row was written while this trigger was disabled, or its key after this transaction took its snapshot.
+HINT:  Change keys, or the existence of the row, in a BEFORE trigger, or in an AFTER trigger whose name sorts after objects_hkey_g_k_hkey. If the registry has fallen behind, run objects.register_holder() for it and this table. In a REPEATABLE READ or SERIALIZABLE transaction, retry.
+SELECT id, k, in_step() FROM g;
+ id | k | in_step 
+----+---+---------
+  2 | B | t
+(1 row)
+
+DROP TRIGGER a_first ON g;
+-- in what an earlier trigger does to a row whose key did not change, nothing is wrong
+CREATE TRIGGER a_first AFTER UPDATE ON g FOR EACH ROW WHEN (NEW.st = 'done')
+	EXECUTE FUNCTION act('DELETE FROM g WHERE id = $1');
+UPDATE g SET st = 'done';
+SELECT count(*), in_step() FROM g;
+ count | in_step 
+-------+---------
+     0 | t
+(1 row)
+
+DROP TRIGGER a_first ON g;
+CREATE TRIGGER a_first AFTER INSERT ON g FOR EACH ROW WHEN (NEW.k IS NULL)
+	EXECUTE FUNCTION act('UPDATE g SET k = ''K'' || id WHERE id = $1');
+INSERT INTO g (id) VALUES (3);
+SELECT id, k, in_step() FROM g;
+ id | k  | in_step 
+----+----+---------
+  3 | K3 | t
+(1 row)
+
+DROP TRIGGER a_first ON g;
+CREATE FUNCTION rename_to(i int, name text) RETURNS int LANGUAGE sql VOLATILE AS
+	'UPDATE g SET k = name WHERE id = i RETURNING id';
+UPDATE g SET st = 'x' WHERE id = 3 RETURNING rename_to(id, 'E');
+ rename_to 
+-----------
+         3
+(1 row)
+
+SELECT id, k, in_step() FROM g;
+ id | k | in_step 
+----+---+---------
+  3 | E | t
+(1 row)
+
+-- several actions of foreign keys on one row
+CREATE TABLE cat (id int PRIMARY KEY, parent int REFERENCES cat ON UPDATE CASCADE, name text);
+SELECT create_key('cat', 'parent', 'name');
+      create_key      
+----------------------
+ cat_parent_name_hkey
+(1 row)
+
+INSERT INTO cat VALUES (1, 1, 'root'), (2, 1, 'a'), (3, 1, 'b');
+UPDATE cat SET id = id + 10, name = name || 'x';
+SELECT id, parent, name FROM cat ORDER BY id;
+ id | parent | name  
+----+--------+-------
+ 11 |     11 | rootx
+ 12 |     11 | ax
+ 13 |     11 | bx
+(3 rows)
+
+SELECT parent, name FROM cat_parent_name_hkey ORDER BY 2;
+ parent | name  
+--------+-------
+     11 | ax
+     11 | bx
+     11 | rootx
+(3 rows)
+
+CREATE TABLE p2 (id int PRIMARY KEY);
+INSERT INTO p2 VALUES (1), (2);
+CREATE TABLE m2 (s int REFERENCES p2 ON DELETE SET NULL, r int REFERENCES p2 ON DELETE SET NULL, d int);
+SELECT create_key('m2', 's', 'r', 'd');
+  create_key   
+---------------
+ m2_s_r_d_hkey
+(1 row)
+
+INSERT INTO m2 VALUES (1, 2, 1);
+DELETE FROM p2;
+SELECT m2, (SELECT count(*) FROM m2_s_r_d_hkey) AS keys FROM m2;
+  m2   | keys 
+-------+------
+ (,,1) |    0
+(1 row)
+
+-- the key is created in the middle of a statement that writes the table
+CREATE TABLE u (k int);
+INSERT INTO u SELECT i FROM generate_series(1, 3) i
+	RETURNING CASE WHEN k = 1 THEN create_key('u', 'k') END;	-- fails
+ERROR:  cannot change "u" because it is being used by active queries in this session
+-- values rewritten through the type of a typed table
+CREATE TYPE pair AS (k numeric(10,2), v int);
+CREATE TABLE ty OF pair;
+SELECT create_key('ty', 'k');
+ create_key 
+------------
+ ty_k_hkey
+(1 row)
+
+SELECT outcome('ALTER TYPE pair ALTER ATTRIBUTE k TYPE numeric(10,0) CASCADE');
+                     outcome                      
+--------------------------------------------------
+ column "k" of "r2.ty" is part of a hierarchy key
+(1 row)
+
+SELECT outcome('ALTER TYPE pair ALTER ATTRIBUTE v TYPE bigint CASCADE');
+ outcome  
+----------
+ accepted
+(1 row)
+
+-- (nor in a transaction that cannot look at the rows it has now)
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT outcome('ALTER TYPE pair ALTER ATTRIBUTE k TYPE numeric(10,0) CASCADE') <> 'accepted' AS refused;
+ refused 
+---------
+ t
+(1 row)
+
+ROLLBACK;
+DROP TABLE g, cat, m2, p2, ty CASCADE;
+DROP TYPE pair;
+------------------------------------------------------------------------
+-- Classes and references
+------------------------------------------------------------------------
+CREATE TABLE shape (a int);
+SELECT create_class('shape');
+ create_class 
+--------------
+ 
+(1 row)
+
+CREATE TABLE circle () INHERITS (shape);
+-- a stored generated reference is computed anew behind the checks' back
+INSERT INTO shape VALUES (1);
+CREATE TABLE gr (a int, r ref GENERATED ALWAYS AS (CASE WHEN a > 0 THEN 'shape:1'::ref END) STORED);
+SELECT reference('gr', 'r', 'shape');
+ reference 
+-----------
+ 
+(1 row)
+
+INSERT INTO gr VALUES (1);
+SELECT current_setting('server_version_num')::int < 170000
+	OR outcome('ALTER TABLE gr ALTER r SET EXPRESSION AS (''shape:777''::ref)')
+	   = 'column "r" of "r2.gr" is a checked reference' AS refused;
+ refused 
+---------
+ t
+(1 row)
+
+-- a row that another trigger, or RETURNING, changes again before its reference is checked
+CREATE TABLE own (id int, n int, r ref);
+SELECT reference('own', 'r', 'shape');
+ reference 
+-----------
+ 
+(1 row)
+
+CREATE FUNCTION again() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF pg_trigger_depth() = 1 THEN EXECUTE TG_ARGV[0] USING NEW.id; END IF;
+	RETURN NULL;
+END $$;
+CREATE TRIGGER a_again AFTER INSERT OR UPDATE ON own FOR EACH ROW
+	EXECUTE FUNCTION again('UPDATE own SET n = coalesce(n, 0) + 1 WHERE id = $1');
+INSERT INTO own VALUES (1, 0, 'shape:77');	-- fails
+ERROR:  insert or update on table "own" violates checked reference "r"
+DETAIL:  Object shape:77 does not exist.
+INSERT INTO own VALUES (1, 0, NULL), (2, 0, 'shape:1');
+UPDATE own SET r = 'shape:77' WHERE id = 1;	-- fails
+ERROR:  insert or update on table "own" violates checked reference "r"
+DETAIL:  Object shape:77 does not exist.
+UPDATE own SET r = 'shape:77', n = 5;	-- fails
+ERROR:  insert or update on table "own" violates checked reference "r"
+DETAIL:  Object shape:77 does not exist.
+SELECT * FROM own ORDER BY id;
+ id | n |    r    
+----+---+---------
+  1 | 1 | 
+  2 | 1 | shape:1
+(2 rows)
+
+CREATE OR REPLACE TRIGGER a_again AFTER INSERT ON own FOR EACH ROW
+	EXECUTE FUNCTION again('UPDATE own SET r = ''shape:1'' WHERE id = $1');
+INSERT INTO own VALUES (3, 0, 'shape:77');	-- the reference that is there in the end counts
+CREATE OR REPLACE TRIGGER a_again AFTER INSERT ON own FOR EACH ROW
+	EXECUTE FUNCTION again('DELETE FROM own WHERE id = $1');
+INSERT INTO own VALUES (4, 0, 'shape:77');
+DROP TRIGGER a_again ON own;
+CREATE FUNCTION touch(i int) RETURNS int LANGUAGE sql VOLATILE AS 'UPDATE own SET n = n + 1 WHERE id = i RETURNING n';
+INSERT INTO own VALUES (5, 0, 'shape:77') RETURNING touch(id);	-- fails
+ERROR:  insert or update on table "own" violates checked reference "r"
+DETAIL:  Object shape:77 does not exist.
+-- or that a later statement changes before a deferred check
+CREATE TABLE later (id int, n int, r ref);
+SELECT reference('later', 'r', 'shape', "deferrable" => true);
+ reference 
+-----------
+ 
+(1 row)
+
+BEGIN;
+SET CONSTRAINTS ALL DEFERRED;
+INSERT INTO later VALUES (1, 0, 'shape:77');
+UPDATE later SET n = 1;
+UPDATE later SET n = 2;
+COMMIT;	-- fails
+ERROR:  insert or update on table "later" violates checked reference "r"
+DETAIL:  Object shape:77 does not exist.
+BEGIN;
+SET CONSTRAINTS ALL DEFERRED;
+INSERT INTO later VALUES (1, 0, 'shape:77'), (2, 0, 'shape:78');
+UPDATE later SET n = 1;
+UPDATE later SET r = NULL WHERE id = 1;
+DELETE FROM later WHERE id = 2;
+COMMIT;
+SELECT * FROM later;
+ id | n | r 
+----+---+---
+  1 | 1 | 
+(1 row)
+
+SELECT * FROM own ORDER BY id;
+ id | n |    r    
+----+---+---------
+  1 | 1 | 
+  2 | 1 | shape:1
+  3 | 0 | shape:1
+(3 rows)
+
+DROP TABLE own, later;
+-- a parent that is no class can be left, a class cannot
+CREATE TABLE mix (m int);
+CREATE TABLE sub () INHERITS (circle, mix);
+SELECT outcome('ALTER TABLE sub NO INHERIT mix'), outcome('ALTER TABLE sub NO INHERIT circle');
+ outcome  |                     outcome                      
+----------+--------------------------------------------------
+ accepted | class "sub" cannot be removed from its hierarchy
+(1 row)
+
+ALTER EVENT TRIGGER objects_adopt DISABLE;	-- the library has the same rule
+SELECT outcome('ALTER TABLE sub NO INHERIT mix'), outcome('ALTER TABLE sub NO INHERIT circle');
+ outcome  |                     outcome                      
+----------+--------------------------------------------------
+ accepted | class "sub" cannot be removed from its hierarchy
+(1 row)
+
+ALTER EVENT TRIGGER objects_adopt ENABLE;
+-- a second condition on the identity column is not a second identity
+ALTER TABLE shape ADD CHECK (ref_is_self(self, tableoid) AND a > 0);
+-- tables that have nothing to do with a class do not matter when it is dropped
+CREATE ROLE regress_r2_mallory;
+GRANT USAGE, CREATE ON SCHEMA r2 TO regress_r2_mallory;
+CREATE TABLE use (r ref);
+SELECT reference('use', 'r', 'shape');
+ reference 
+-----------
+ 
+(1 row)
+
+SET ROLE regress_r2_mallory;
+CREATE TABLE mc (n int);
+SELECT create_class('mc');
+ create_class 
+--------------
+ 
+(1 row)
+
+CREATE TABLE mr (r ref);
+SELECT reference('mr', 'r', 'mc');
+ reference 
+-----------
+ 
+(1 row)
+
+REVOKE UPDATE ON mr FROM regress_r2_mallory;
+RESET ROLE;
+DROP TABLE sub;
+INSERT INTO circle VALUES (2);
+INSERT INTO use SELECT self FROM circle;
+DROP TABLE circle;	-- fails: referenced
+ERROR:  dropping table "circle" violates checked reference "r" on table "use"
+DETAIL:  Objects of "circle" are still referenced from table "use".
+HINT:  Remove the references, or drop table "use" at the same time.
+TRUNCATE use;
+DROP TABLE circle;
+-- the owner of a referencing table needs no right to UPDATE it for deletes to cascade
+SET ROLE regress_r2_mallory;
+SELECT unreference('mr', 'r');
+ unreference 
+-------------
+ 
+(1 row)
+
+SELECT reference('mr', 'r', 'mc', 'cascade');
+ reference 
+-----------
+ 
+(1 row)
+
+REVOKE UPDATE ON mr FROM regress_r2_mallory;
+INSERT INTO mc VALUES (1);
+INSERT INTO mr SELECT self FROM mc;
+DELETE FROM mc;
+SELECT count(*) FROM mr;
+ count 
+-------
+     0
+(1 row)
+
+RESET ROLE;
+-- a superuser makes a class of somebody else's table
+SET ROLE regress_r2_mallory;
+CREATE TABLE theirs (n int);
+RESET ROLE;
+SELECT create_class('theirs');
+ create_class 
+--------------
+ 
+(1 row)
+
+SELECT relowner::regrole FROM pg_class WHERE oid = 'theirs_self_seq'::regclass;
+      relowner      
+--------------------
+ regress_r2_mallory
+(1 row)
+
+-- a cast function that is not in its original state does not change hands quietly
+SET ROLE regress_r2_mallory;
+CREATE OR REPLACE FUNCTION theirs(ref) RETURNS theirs LANGUAGE sql STABLE PARALLEL SAFE
+	AS 'SELECT objects.deref($1, NULL::r2.theirs) LIMIT 1';
+RESET ROLE;
+CREATE ROLE regress_r2_alice;
+ALTER TABLE theirs OWNER TO regress_r2_alice;	-- fails
+ERROR:  class "r2.theirs" cannot change hands while the function r2.theirs(objects.ref) that casts references to it is that of regress_r2_mallory
+DETAIL:  The function has been changed, or replaced by another. It runs with the rights of whoever follows a reference into the class.
+HINT:  To have it made anew: DROP FUNCTION r2.theirs(objects.ref) CASCADE; SELECT objects.adopt('r2.theirs');
+DROP FUNCTION theirs(ref) CASCADE;
+SELECT adopt('theirs');
+ adopt 
+-------
+ 
+(1 row)
+
+ALTER TABLE theirs OWNER TO regress_r2_alice;
+SELECT proowner::regrole FROM pg_proc WHERE oid = 'theirs(ref)'::regprocedure;
+     proowner     
+------------------
+ regress_r2_alice
+(1 row)
+
+-- nor is one of somebody else's repaired in passing
+SET ROLE regress_r2_mallory;
+SET check_function_bodies = off;
+CREATE OR REPLACE FUNCTION mc(ref) RETURNS mc LANGUAGE sql STABLE PARALLEL SAFE
+	AS 'SELECT objects.deref($1, NULL::nope)';
+RESET check_function_bodies;
+RESET ROLE;
+CREATE TABLE unrelated (a int);
+SELECT prosrc FROM pg_proc WHERE oid = 'mc(ref)'::regprocedure;
+                prosrc                
+--------------------------------------
+ SELECT objects.deref($1, NULL::nope)
+(1 row)
+
+ALTER TABLE mc ADD COLUMN o int;
+SELECT prosrc FROM pg_proc WHERE oid = 'mc(ref)'::regprocedure;
+                prosrc                 
+---------------------------------------
+ SELECT objects.deref($1, NULL::r2.mc)
+(1 row)
+
+-- the owner of a class changes it without its subclass, which is another's
+CREATE TABLE above (n int);
+SELECT create_class('above');
+ create_class 
+--------------
+ 
+(1 row)
+
+CREATE TABLE below () INHERITS (above);
+ALTER TABLE ONLY above OWNER TO regress_r2_mallory;
+ALTER TABLE below OWNER TO regress_r2_alice;
+SET ROLE regress_r2_mallory;
+ALTER TABLE ONLY above ALTER COLUMN n SET DEFAULT 1;
+RESET ROLE;
+DROP TABLE below, above;
+DROP TABLE mr, mc, theirs, unrelated;
+DROP TABLE use, gr, mix, shape;
+------------------------------------------------------------------------
+-- Dereferences
+------------------------------------------------------------------------
+-- a virtual column that fails does not matter to who reads another one
+CREATE TABLE city (cname text, size int, density int GENERATED ALWAYS AS (1000 / nullif(size, 7)) :kind);
+SELECT create_class('city');
+ create_class 
+--------------
+ 
+(1 row)
+
+CREATE TABLE port () INHERITS (city);
+INSERT INTO city VALUES ('some', 10);
+\if :v18
+INSERT INTO city VALUES ('zero', 0);
+\endif
+CREATE TABLE visit AS SELECT row_number() OVER (ORDER BY size DESC)::int AS id, self AS r FROM city;
+SELECT count(r ->> 'cname') = count(*) AS late FROM visit;
+ late 
+------
+ t
+(1 row)
+
+SET pg_objects.deref_join = off;
+SELECT count((r::city).cname) = count(*) AS off FROM visit;
+ off 
+-----
+ t
+(1 row)
+
+SELECT (r::city).density, r ->> 'density' AS late, to_json(r) ->> 'density' AS json FROM visit WHERE id = 1;
+ density | late | json 
+---------+------+------
+     100 | 100  | 100
+(1 row)
+
+SET pg_objects.deref_join = on;
+SELECT count((r::city).cname) = count(*) AS joined FROM visit;
+ joined 
+--------
+ t
+(1 row)
+
+SELECT NOT :'v18' OR outcome('SELECT (r::city).density FROM visit') = 'division by zero' AS fails;
+ fails 
+-------
+ t
+(1 row)
+
+DELETE FROM visit WHERE id = 2;
+-- what a subquery, a view or a CTE calls a column can fail all the same
+CREATE TABLE note (id int, good boolean, target text);
+INSERT INTO note SELECT id, true, r::text FROM visit;
+INSERT INTO note VALUES (3, false, 'no reference');
+CREATE VIEW nv AS SELECT id, good, target::ref AS tr FROM note;
+SELECT count(CASE WHEN good THEN (tr::city).cname END) FROM nv;
+ count 
+-------
+     1
+(1 row)
+
+SELECT count((tr::city).cname) FILTER (WHERE good) FROM (SELECT good, target::ref AS tr FROM note) s;
+ count 
+-------
+     1
+(1 row)
+
+WITH c AS (SELECT good, target::ref AS tr FROM note) SELECT count(CASE WHEN good THEN (tr::city).cname END) FROM c;
+ count 
+-------
+     1
+(1 row)
+
+-- (UNION ALL computes its columns for every row, with or without us)
+EXPLAIN (COSTS OFF) SELECT (tr::city).cname FROM (SELECT target::ref AS tr FROM note UNION ALL SELECT r FROM visit) s;
+          QUERY PLAN           
+-------------------------------
+ Result
+   ->  Append
+         ->  Seq Scan on note
+         ->  Seq Scan on visit
+(4 rows)
+
+SELECT count(CASE WHEN good THEN (tr::city).cname END) FROM nv JOIN (SELECT 3 AS id UNION SELECT 1) i USING (id);
+ count 
+-------
+     1
+(1 row)
+
+-- a column that is stored is still joined, through all of these
+CREATE VIEW vv AS SELECT id, r AS vr FROM visit;
+EXPLAIN (COSTS OFF) SELECT (vr::city).cname FROM vv;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Merge Right Join
+   Merge Cond: (city.self = visit.r)
+   ->  Merge Append
+         Sort Key: city.self
+         ->  Index Scan using city_self_key on city city_1
+         ->  Index Scan using port_self_key on port city_2
+   ->  Sort
+         Sort Key: visit.r
+         ->  Seq Scan on visit
+(9 rows)
+
+EXPLAIN (COSTS OFF) WITH c AS (SELECT * FROM vv) SELECT (vr::city).cname FROM c;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Merge Right Join
+   Merge Cond: (city.self = visit.r)
+   ->  Merge Append
+         Sort Key: city.self
+         ->  Index Scan using city_self_key on city city_1
+         ->  Index Scan using port_self_key on port city_2
+   ->  Sort
+         Sort Key: visit.r
+         ->  Seq Scan on visit
+(9 rows)
+
+-- a cached query looks the names up again when the class has changed
+RESET pg_objects.deref_join;
+CREATE TABLE item (nm text, price int);
+SELECT create_class('item');
+ create_class 
+--------------
+ 
+(1 row)
+
+INSERT INTO item VALUES ('x', 100), ('y', 100);
+CREATE TABLE line AS SELECT row_number() OVER (ORDER BY nm)::int AS id, self AS r FROM item;
+CREATE FUNCTION price(r ref) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN (r::item).price; END $$;
+PREPARE cost AS SELECT (r::item).price FROM line WHERE id = 1;
+PREPARE direct AS SELECT (deref(r, NULL::item)).price, price(r) FROM line WHERE id = 1;
+EXECUTE cost; EXECUTE direct;
+ price 
+-------
+   100
+(1 row)
+
+ price | price 
+-------+-------
+   100 |   100
+(1 row)
+
+ALTER TABLE item RENAME price TO price_old;
+ALTER TABLE item ADD COLUMN price int DEFAULT 7;
+EXECUTE cost; EXECUTE direct;
+ price 
+-------
+     7
+(1 row)
+
+ price | price 
+-------+-------
+     7 |     7
+(1 row)
+
+ALTER TABLE item DROP COLUMN price_old;
+EXECUTE cost; EXECUTE direct;
+ price 
+-------
+     7
+(1 row)
+
+ price | price 
+-------+-------
+     7 |     7
+(1 row)
+
+DEALLOCATE ALL;
+-- a cursor that failed in a savepoint uses nothing any more
+CREATE FUNCTION boom(i int) RETURNS int LANGUAGE plpgsql AS $$
+BEGIN IF i = 2 THEN RAISE EXCEPTION 'boom'; END IF; RETURN i; END $$;
+SET pg_objects.deref_join = off;
+BEGIN;
+DECLARE c CURSOR FOR SELECT (r::item).nm, boom(id) FROM line ORDER BY id;
+FETCH 1 FROM c;
+ nm | boom 
+----+------
+ x  |    1
+(1 row)
+
+SAVEPOINT s;
+FETCH 1 FROM c;	-- fails
+ERROR:  boom
+ROLLBACK TO s;
+ALTER TABLE item ADD COLUMN a1 int;
+ROLLBACK;
+-- one that did not fail keeps the class locked, and in use
+BEGIN;
+DECLARE c CURSOR FOR SELECT id, (r::item).nm FROM line ORDER BY id;
+SAVEPOINT s;
+FETCH 1 FROM c;
+ id | nm 
+----+----
+  1 | x
+(1 row)
+
+ROLLBACK TO s;
+SELECT count(*) AS locks FROM pg_locks WHERE pid = pg_backend_pid() AND relation = 'item'::regclass;
+ locks 
+-------
+     1
+(1 row)
+
+SELECT outcome('TRUNCATE item');
+                                      outcome                                      
+-----------------------------------------------------------------------------------
+ cannot TRUNCATE "item" because it is being used by active queries in this session
+(1 row)
+
+FETCH 1 FROM c;
+ id | nm 
+----+----
+  2 | y
+(1 row)
+
+CLOSE c;
+TRUNCATE item;
+ROLLBACK;
+-- the index is replaced in a savepoint that is rolled back
+BEGIN;
+DECLARE c CURSOR FOR SELECT id, (r::item).nm FROM line ORDER BY id;
+SAVEPOINT s;
+REINDEX TABLE item;
+FETCH 1 FROM c;
+ id | nm 
+----+----
+  1 | x
+(1 row)
+
+ROLLBACK TO s;
+FETCH 1 FROM c;
+ id | nm 
+----+----
+  2 | y
+(1 row)
+
+COMMIT;
+-- a cast function that runs as its owner is not looked through
+CREATE TABLE vault (nm text, len int GENERATED ALWAYS AS (length(nm)) :kind);
+SELECT create_class('vault');
+ create_class 
+--------------
+ 
+(1 row)
+
+INSERT INTO vault VALUES ('gold');
+CREATE TABLE door AS SELECT self AS r FROM vault;
+ALTER FUNCTION vault(ref) SECURITY DEFINER;
+GRANT USAGE ON SCHEMA r2 TO regress_r2_alice;
+GRANT SELECT ON door TO regress_r2_alice;
+SET ROLE regress_r2_alice;
+SELECT (r::vault).nm, (r::vault).len FROM door;
+  nm  | len 
+------+-----
+ gold |   4
+(1 row)
+
+SELECT (deref(r, NULL::vault)).nm FROM door;	-- fails
+ERROR:  permission denied for table vault
+RESET ROLE;
+-- a function that dereferences, called for every row by a command that
+-- rewrites the table and then its indexes
+CREATE TABLE peer (nm text, sz int, p ref);
+SELECT create_class('peer');
+ create_class 
+--------------
+ 
+(1 row)
+
+INSERT INTO peer VALUES ('x', 1, 'peer:1');
+CREATE FUNCTION there(r ref) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN objects.ref_exists(r); END $$;
+ALTER TABLE peer ADD CHECK (there(p)), ALTER sz TYPE bigint;
+CREATE INDEX ON peer (there(p));
+CREATE FUNCTION not_there(r ref) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN RETURN r OPERATOR(objects.->>) 'nm' IS NULL AND (r::r2.peer).nm IS NULL AND NOT objects.ref_exists(r); END $$;
+ALTER TABLE peer DROP CONSTRAINT peer_p_check;
+UPDATE peer SET p = 'peer:99';
+ALTER TABLE peer ADD CHECK (not_there(p)), ALTER sz TYPE int;
+CREATE INDEX ON peer (not_there(p));
+-- a probe kept at hand notices that the class named by the cast is no longer readable
+CREATE TABLE sc () INHERITS (item);
+INSERT INTO sc (nm, price) VALUES ('s', 1);
+GRANT USAGE ON SCHEMA r2 TO regress_r2_alice;
+GRANT SELECT ON item TO regress_r2_alice;
+CREATE FUNCTION nm(r ref) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN (r::item).nm; END $$;
+CREATE FUNCTION lock_out() RETURNS void LANGUAGE sql SECURITY DEFINER
+	SET search_path = r2 AS 'REVOKE SELECT ON item FROM regress_r2_alice';
+SELECT self AS s FROM sc \gset
+BEGIN;
+SET LOCAL ROLE regress_r2_alice;
+SELECT nm(:'s');
+ nm 
+----
+ s
+(1 row)
+
+SELECT lock_out();
+ lock_out 
+----------
+ 
+(1 row)
+
+SELECT nm(:'s');	-- fails
+ERROR:  permission denied for table sc
+ROLLBACK;
+\set ECHO none
